@@ -72,10 +72,33 @@ fn total_size(headers: &HeaderMap) -> u64 {
         })
         .unwrap_or(0)
 }
+fn image_prefix(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[0xff, 0xd8, 0xff])
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"BM")
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
+async fn fetch_playlist(app: &App, url: &str) -> Result<(Vec<u8>, String, HeaderMap)> {
+    let r = net::request(app, Method::GET, url, &HeaderMap::new()).await?;
+    if !r.status().is_success() {
+        return Err(Error::bad(format!(
+            "媒体探测返回 HTTP {}",
+            r.status().as_u16()
+        )));
+    }
+    let url = r.url().to_string();
+    let headers = r.headers().clone();
+    Ok((net::bytes(r, 4 * 1024 * 1024, false).await?, url, headers))
+}
 async fn chunk(app: &App, url: &str, range: &str) -> Result<(Vec<u8>, String, HeaderMap)> {
     let mut headers = HeaderMap::new();
     headers.insert("range", range.parse().unwrap());
-    let r = net::request(app, Method::GET, url, &headers).await?;
+    let mut r = net::request(app, Method::GET, url, &headers).await?;
+    if matches!(r.status().as_u16(), 416 | 501) {
+        r = net::request(app, Method::GET, url, &HeaderMap::new()).await?;
+    }
     if !r.status().is_success() {
         return Err(Error::bad(format!(
             "媒体探测返回 HTTP {}",
@@ -87,9 +110,9 @@ async fn chunk(app: &App, url: &str, range: &str) -> Result<(Vec<u8>, String, He
     Ok((net::bytes(r, 512 * 1024, true).await?, url, headers))
 }
 async fn local_probe(prefix: Vec<u8>, tail: Option<(u64, Vec<u8>)>) -> Result<Value> {
-    // 部分 HLS 分片前置 PNG 图片头，自动识别会只看到小图片。
+    // 部分 HLS 分片前置 PNG/JPEG/GIF/WebP/BMP 图片头，自动识别会只看到小图片。
     // 连续五个 TS 同步字节确认媒体容器后，交给 MPEG-TS 解复用器识别实际视频。
-    let image_ts = prefix.starts_with(b"\x89PNG\r\n\x1a\n")
+    let image_ts = image_prefix(&prefix)
         && prefix
             .windows(188 * 4 + 1)
             .any(|data| (0..5).all(|index| data[index * 188] == 0x47));
@@ -222,7 +245,13 @@ fn media_duration(v: &Value) -> f64 {
         .unwrap_or(0.0)
 }
 async fn inspect(app: &App, e: &Episode) -> Result<MediaInfo> {
-    let (prefix, mut base, headers) = chunk(app, &e.url, "bytes=0-524287").await?;
+    let looks_m3u8 =
+        net::valid_url(&e.url).is_ok_and(|url| url.path().to_ascii_lowercase().ends_with(".m3u8"));
+    let (prefix, mut base, headers) = if looks_m3u8 {
+        fetch_playlist(app, &e.url).await?
+    } else {
+        chunk(app, &e.url, "bytes=0-524287").await?
+    };
     let mut info = MediaInfo {
         probe_version: 3,
         size: total_size(&headers),
@@ -244,7 +273,7 @@ async fn inspect(app: &App, e: &Episode) -> Result<MediaInfo> {
             let url = net::valid_url(&base)?
                 .join(next)
                 .map_err(|_| Error::bad("HLS 地址无效"))?;
-            let (data, new_base, _) = chunk(app, url.as_str(), "bytes=0-524287").await?;
+            let (data, new_base, _) = fetch_playlist(app, url.as_str()).await?;
             if !is_hls(&data) {
                 return Err(Error::bad("HLS 子清单无效"));
             }
@@ -415,6 +444,41 @@ pub(crate) fn client_only(info: &MediaInfo) -> Option<u16> {
         .filter(|status| client_only_status(*status))
 }
 
+/// 服务端因地区拦截、连接断开、超时或临时上游错误无法读取清单时，
+/// 仍可由播放器所在网络尝试直接连接上游 `.m3u8`；404/410 失效、网页、图片及已确认加密不在此列。
+pub(crate) fn client_direct_reason(info: &MediaInfo) -> Option<String> {
+    if info.kind != "hls" || info.encrypted {
+        return None;
+    }
+    if let Some(status) = client_only(info) {
+        return Some(format!("HTTP {status}"));
+    }
+    if let Some(status) = info
+        .warning
+        .strip_prefix("媒体探测返回 HTTP ")
+        .and_then(|status| status.parse::<u16>().ok())
+        .filter(|status| matches!(status, 408 | 429 | 500..=599))
+    {
+        return Some(format!("HTTP {status}"));
+    }
+    if matches!(
+        info.warning.as_str(),
+        "上游连接、读取或证书验证失败"
+            | "上游响应未完整读取"
+            | "服务端探测超时，仍尝试客户端直连"
+            | "源域名解析失败"
+            | "源域名解析超时"
+    ) {
+        return Some(info.warning.clone());
+    }
+    None
+}
+
+pub(crate) fn client_direct_eligible(info: &MediaInfo, url: &str) -> bool {
+    client_direct_reason(info).is_some()
+        && net::valid_url(url).is_ok_and(|url| url.path().to_ascii_lowercase().ends_with(".m3u8"))
+}
+
 pub(crate) fn require_available(info: &MediaInfo) -> Result<()> {
     if matches!(
         info.warning.as_str(),
@@ -433,17 +497,13 @@ pub(crate) fn require_available(info: &MediaInfo) -> Result<()> {
     Ok(())
 }
 
-/// 只有起播准备明确选中的兜底可放行，网页和普通原生播放仍沿用严格检查。
+/// 只有起播准备或菜单明确标记的兜底可放行，网页和普通原生播放仍沿用严格检查。
 pub(crate) fn require_native_available(
     info: &MediaInfo,
     url: &str,
     client_only_delivery: bool,
 ) -> Result<()> {
-    if client_only_delivery
-        && !info.encrypted
-        && client_only(info).is_some()
-        && net::valid_url(url).is_ok_and(|url| url.path().to_ascii_lowercase().ends_with(".m3u8"))
-    {
+    if client_only_delivery && client_direct_eligible(info, url) {
         return Ok(());
     }
     require_available(info)

@@ -2,7 +2,7 @@
 use crate::{access, auth, catalog, core::*, fntv, hls_direct, net, playback, probe};
 use axum::{
     extract::{Path, Request, State},
-    http::{HeaderMap, Method},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Redirect, Response},
 };
 use catalog::Episode;
@@ -328,13 +328,16 @@ pub(crate) async fn prepare_start(
             }
             // HLS 备选在下面实时检查清单与首个分片，识别结果过期不影响候选资格；
             // 文件直链没有实时检查，只采用仍在有效期内的识别结果。
-            let known = probe::last_known(&candidate)
-                .filter(|info| info.kind == "hls" || probe::cached(&candidate).is_some());
+            let cached = probe::cached(&candidate);
+            let known =
+                probe::last_known(&candidate).filter(|info| info.kind == "hls" || cached.is_some());
             match known {
                 Some(info) if probe::verified(&info) => measured.push((candidate, info, source)),
-                // 已确认失效、被拒绝或不是媒体的来源不再尝试。
-                Some(_) => {}
-                None => unknown.push((candidate, source)),
+                // 缓存期内已确认失效、被拒绝、加密或不是媒体的来源不再尝试；临时超时或过期后重新识别。
+                Some(info)
+                    if cached.is_some()
+                        && (probe::require_available(&info).is_err() || info.encrypted) => {}
+                _ => unknown.push((candidate, source)),
             }
         }
     }
@@ -402,14 +405,14 @@ pub(crate) async fn prepare_start(
         .await?;
         return Ok((candidate, info, Some(notice), false));
     }
-    // 没有确认可用的同集来源时，才让播放器所在网络尝试被服务器拒绝的清单。
+    // 没有确认可用的同集来源时，才让播放器所在网络尝试被服务器拒绝或不可达的清单。
     if *app.forbid_proxy.borrow()
-        && let Some(status) = probe::client_only(info)
+        && let Some(reason) = probe::client_direct_reason(info)
         && probe::require_native_available(info, &current.url, true).is_ok()
     {
         let original = catalog::source(app, &original_film.source_id).await?;
         let notice = format!(
-            "服务器无法读取来源“{}”的清单（HTTP {status}），已交给播放器直接连接上游尝试；如仍失败请换源",
+            "服务器无法读取来源“{}”的清单（{reason}），已交给播放器直接连接上游尝试；如仍失败请换源",
             original.name
         );
         return Ok((current.clone(), info.clone(), Some(notice), true));
@@ -906,12 +909,26 @@ async fn create_menu(
             catalog::available(app, &who.user.id, &text(file, "guid")).await?;
         // 识别结果过期后仍按上一次识别的格式交付；尚未识别的线路按地址判断，
         // HLS 不会被当成 MP4 地址。
-        let kind = probe::last_known(&target).unwrap_or_default().kind;
+        let known = probe::last_known(&target);
+        let kind = known
+            .as_ref()
+            .map(|info| info.kind.clone())
+            .unwrap_or_default();
         let hls = kind == "hls"
             || kind.is_empty()
                 && net::valid_url(&target.url)
                     .is_ok_and(|url| url.path().to_ascii_lowercase().ends_with(".m3u8"));
         let extension = if hls { "m3u8" } else { "mp4" };
+        let allow_client_direct = *app.forbid_proxy.borrow()
+            && ((client_only && target.id == e.id)
+                || known.as_ref().map_or_else(
+                    || {
+                        target.id != e.id
+                            && net::valid_url(&target.url)
+                                .is_ok_and(|url| url.path().to_ascii_lowercase().ends_with(".m3u8"))
+                    },
+                    |info| probe::client_direct_eligible(info, &target.url),
+                ));
         choices.push(Choice {
             episode_id: target.id.clone(),
             source_id: source.id,
@@ -927,8 +944,9 @@ async fn create_menu(
             media_url: target.url,
             link: format!("{origin}/v/native-menu/{token}/{index}.{extension}"),
             kind,
-            // 仅本次准备选中的来源获准兜底，其他菜单项不能借此绕过预检。
-            client_only: client_only && target.id == e.id && *app.forbid_proxy.borrow(),
+            // 本次准备选中的兜底项、已观测为服务端受阻的 `.m3u8` 菜单项，以及尚未探测的备选 `.m3u8`
+            // 获准按需走客户端直连兜底；已探测为正常的常规菜单项不会因后续上游故障自动变成跳转通道。
+            client_only: allow_client_direct,
         });
     }
     let grouped = catalog::history_film_ids(app, &who.user.id, &e.film_id).await?;
@@ -1349,14 +1367,14 @@ fn playlist_link(
 
 struct DirectManifestError {
     error: Error,
-    upstream_status: Option<u16>,
+    client_direct_reason: Option<String>,
 }
 
 impl From<Error> for DirectManifestError {
     fn from(error: Error) -> Self {
         Self {
             error,
-            upstream_status: None,
+            client_direct_reason: None,
         }
     }
 }
@@ -1373,18 +1391,32 @@ async fn direct_manifest(
     // 只读取并解压有界清单。视频、音频、密钥和初始化分片仍由客户端直接读取上游。
     let response = net::request(app, Method::GET, url, &HeaderMap::new())
         .await
-        .map_err(|error| Error(error.0, format!("HLS 清单读取失败：{}", error.1)))?;
+        .map_err(|error| {
+            let reason = error.1.clone();
+            DirectManifestError {
+                error: Error(error.0, format!("HLS 清单读取失败：{}", error.1)),
+                client_direct_reason: (error.0 != StatusCode::FORBIDDEN).then_some(reason),
+            }
+        })?;
     if !response.status().is_success() {
         let status = response.status().as_u16();
+        let eligible = probe::client_only_status(status) || matches!(status, 408 | 429 | 500..=599);
         return Err(DirectManifestError {
             error: Error::bad(format!("HLS 清单返回 HTTP {status}，请刷新来源或换源")),
-            upstream_status: Some(status),
+            client_direct_reason: eligible.then(|| format!("HTTP {status}")),
         });
     }
     let base = net::valid_url(response.url().as_str())?;
     let bytes = net::bytes(response, 4 * 1024 * 1024, false)
         .await
-        .map_err(|error| Error(error.0, format!("HLS 清单读取失败：{}", error.1)))?;
+        .map_err(|error| {
+            let reason = error.1.clone();
+            let retryable = reason == "上游响应未完整读取";
+            DirectManifestError {
+                error: Error(error.0, format!("HLS 清单读取失败：{}", error.1)),
+                client_direct_reason: retryable.then_some(reason),
+            }
+        })?;
     if !probe::is_hls(&bytes) {
         return Err(Error::bad("播放地址未返回有效 HLS 清单，请刷新来源或换源").into());
     }
@@ -1522,8 +1554,8 @@ async fn stale_direct_asset(
     else {
         return Ok(None);
     };
-    // 兜底直连与转发会话沿用原有的严格路径。
-    if p.mode != "direct" || !choice.is_hls() || choice.client_only {
+    // 转发会话沿用原有的严格路径；已由服务端生成并登记子资源的直链清单可继续直读。
+    if p.mode != "direct" || !choice.is_hls() {
         return Ok(None);
     }
     let (e, _, _) = catalog::available(app, &who.user.id, &choice.episode_id).await?;
@@ -1666,15 +1698,15 @@ async fn media_inner(
                 Err(error)
                     if choice.client_only
                         && *app.forbid_proxy.borrow()
-                        && error.upstream_status.is_some_and(probe::client_only_status) =>
+                        && error.client_direct_reason.is_some() =>
                 {
+                    let reason = error.client_direct_reason.unwrap();
                     let fresh_who = identity(app, &menu).await?;
                     validate_choice(app, &fresh_who, &menu, &choice).await?;
                     let source = catalog::source(app, &choice.source_id).await?;
                     let notice = format!(
-                        "服务器无法读取来源“{}”的清单（HTTP {}），已交给播放器直连上游尝试；如仍失败请换源",
-                        source.name,
-                        error.upstream_status.unwrap()
+                        "服务器无法读取来源“{}”的清单（{reason}），已交给播放器直连上游尝试；如仍失败请换源",
+                        source.name
                     );
                     playback::event(app, &p, "client_direct_attempt", &notice).await?;
                     return Ok(Redirect::temporary(&media_url).into_response());

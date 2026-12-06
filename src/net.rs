@@ -36,7 +36,7 @@ impl Clients {
             .read_timeout(Duration::from_secs(20))
             .pool_idle_timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(32)
-            .user_agent("TV-Rust/0.1 (+source-subscription)")
+            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .build()
             .map_err(|_| Error::bad("无法建立上游连接"))?;
         if clients.len() >= 32

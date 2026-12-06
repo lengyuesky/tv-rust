@@ -110,11 +110,197 @@ pub fn group_key(f: &Film) -> String {
     .to_string()
 }
 
+fn strip_episode_suffixes(label: &str) -> String {
+    static TRAILING_BRACKET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\s*[\(\[（【]([^\)\]）】]+)[\)\]）】]\s*$").unwrap()
+    });
+    static SAFE_TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:完结|大结局|全集|更新|无水印|hd|bd|uhd|4k|2160p|1080p|720p|480p|蓝光|超清|高清|标清|极清|原画|臻彩|中英双字|中英字幕|中文字幕|双语字幕|中字|双字|中英|英字|字幕|国语|粤语|英语|日语|韩语|原声|双语|配音|[\s\-_/·]+)+$").unwrap()
+    });
+    let mut s = label.trim().to_owned();
+    loop {
+        if let Some(cap) = TRAILING_BRACKET.captures(&s) {
+            let inner = cap.get(1).unwrap().as_str().trim();
+            if SAFE_TAG.is_match(inner) {
+                s.truncate(cap.get(0).unwrap().start());
+                s = s.trim_end().to_owned();
+                continue;
+            }
+        }
+        if let Some(next) = strip_trailing_safe_token(&s) {
+            s = next;
+            continue;
+        }
+        break;
+    }
+    s
+}
+
+fn strip_trailing_safe_token(input: &str) -> Option<String> {
+    const TOKENS: &[&str] = &[
+        "中英双字",
+        "中英字幕",
+        "中文字幕",
+        "双语字幕",
+        "大结局",
+        "无水印",
+        "2160p",
+        "1080p",
+        "720p",
+        "480p",
+        "uhd",
+        "完结",
+        "全集",
+        "更新",
+        "蓝光",
+        "超清",
+        "高清",
+        "标清",
+        "极清",
+        "原画",
+        "臻彩",
+        "中字",
+        "双字",
+        "中英",
+        "英字",
+        "字幕",
+        "国语",
+        "粤语",
+        "英语",
+        "日语",
+        "韩语",
+        "原声",
+        "双语",
+        "配音",
+        "4k",
+        "hd",
+        "bd",
+    ];
+    let trimmed = input.trim_end();
+    for token in TOKENS {
+        let Some(split) = trimmed.len().checked_sub(token.len()) else {
+            continue;
+        };
+        if !trimmed.is_char_boundary(split) || !trimmed[split..].eq_ignore_ascii_case(token) {
+            continue;
+        }
+        let prefix = &trimmed[..split];
+        let Some(last) = prefix.chars().last() else {
+            continue;
+        };
+        // 纯 ASCII 后缀（如 hd/1080p）或中文后缀必须紧跟分隔符或“集/话/期”，
+        // 避免把 "1080p" 单独拆空或误剥离其他词尾。
+        let boundary =
+            last.is_whitespace() || matches!(last, '-' | '_' | '/' | '·' | '集' | '话' | '期');
+        if boundary {
+            let cleaned = prefix.trim_end_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '-' | '_' | '/' | '·')
+            });
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn is_non_feature_movie(title: &str) -> bool {
+    let lower = title.to_lowercase();
+    [
+        "预告", "花絮", "特辑", "彩蛋", "片花", "宣传", "先导", "番外", "访谈", "幕后", "解说",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| matches!(part, "mv" | "pv"))
+}
+
+fn is_movie_feature_label(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() || is_non_feature_movie(trimmed) || !work_markers(trimmed).is_empty() {
+        return false;
+    }
+    const FEATURE_TOKENS: &[&str] = &[
+        "中英双字",
+        "中英字幕",
+        "中文字幕",
+        "双语字幕",
+        "blu-ray",
+        "bluray",
+        "web-dl",
+        "webdl",
+        "bdrip",
+        "hdrip",
+        "dvdrip",
+        "无水印",
+        "2160p",
+        "1080p",
+        "720p",
+        "480p",
+        "uhd",
+        "cam",
+        "dvd",
+        "web",
+        "正片",
+        "全集",
+        "电影",
+        "蓝光",
+        "超清",
+        "高清",
+        "标清",
+        "极清",
+        "原画",
+        "臻彩",
+        "中字",
+        "双字",
+        "中英",
+        "英字",
+        "字幕",
+        "国语",
+        "粤语",
+        "英语",
+        "日语",
+        "韩语",
+        "原声",
+        "双语",
+        "配音",
+        "4k",
+        "hd",
+        "bd",
+        "tc",
+        "ts",
+    ];
+    let mut rest = trimmed.to_lowercase();
+    loop {
+        rest = rest
+            .trim_start_matches(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '-' | '_' | '/' | '·' | '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】'
+                    )
+            })
+            .to_owned();
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(next) = FEATURE_TOKENS
+            .iter()
+            .find_map(|token| rest.strip_prefix(token))
+        else {
+            return false;
+        };
+        rest = next.to_owned();
+    }
+}
+
 pub(crate) fn episode_number(label: &str) -> Option<u32> {
     static LABEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)^(?:第\s*([0-9零〇一二两三四五六七八九十百千]+)\s*[集话期]|(?:ep?|episode)\s*([0-9]+)|([0-9]+))$").unwrap()
+        regex::Regex::new(r"(?i)^(?:第?\s*([0-9零〇一二两三四五六七八九十百千]+)\s*[集话期]|(?:s0?1\s*e|ep?|episode)\s*([0-9]+)|([0-9]+))$").unwrap()
     });
-    let captures = LABEL.captures(label.trim())?;
+    let normalized = strip_episode_suffixes(label);
+    let captures = LABEL.captures(normalized.trim())?;
     let number = captures.iter().skip(1).flatten().next()?.as_str();
     if let Ok(n) = number.parse::<u32>() {
         return (n > 0 && n <= 9999).then_some(n);
@@ -202,18 +388,43 @@ pub async fn switch_episode_hint(
         .filter(|e| line.is_none_or(|name| e.line_name == name))
         .collect();
     let matching = if from.kind == "Movie" {
-        // 花絮、预告和多个剪辑不猜测为正片。
-        if original.title.trim() != "正片" {
+        // 花絮、预告和多个剪辑不猜测为正片；识别常见电影清晰度/音轨标签（HD、1080P、中字等）及单集线路。
+        let original_is_feature = is_movie_feature_label(&original.title)
+            || (!is_non_feature_movie(&original.title)
+                && work_markers(&original.title).is_empty()
+                && episodes(app, from_id)
+                    .await?
+                    .iter()
+                    .filter(|e| e.line_name == original.line_name)
+                    .count()
+                    == 1);
+        if !original_is_feature {
             None
         } else {
-            let mut lines = BTreeMap::<i64, Vec<&Episode>>::new();
-            for e in candidates.iter().filter(|e| e.title.trim() == "正片") {
-                lines.entry(e.line_order).or_default().push(e);
+            let mut by_line = BTreeMap::<i64, Vec<&Episode>>::new();
+            for e in &candidates {
+                by_line.entry(e.line_order).or_default().push(e);
             }
-            lines
-                .into_values()
-                .next()
-                .and_then(|matches| (matches.len() == 1).then(|| matches[0]))
+            let mut matched_line: Option<Vec<&Episode>> = None;
+            for line_eps in by_line.into_values() {
+                let explicit: Vec<&Episode> = line_eps
+                    .iter()
+                    .copied()
+                    .filter(|e| is_movie_feature_label(&e.title))
+                    .collect();
+                if !explicit.is_empty() {
+                    matched_line = Some(explicit);
+                    break;
+                }
+                if line_eps.len() == 1
+                    && !is_non_feature_movie(&line_eps[0].title)
+                    && work_markers(&line_eps[0].title).is_empty()
+                {
+                    matched_line = Some(line_eps);
+                    break;
+                }
+            }
+            matched_line.and_then(|matches| (matches.len() == 1).then(|| matches[0]))
         }
     } else if let Some(number) = episode_number(&original.title) {
         let mut lines = BTreeMap::<i64, Vec<&Episode>>::new();
@@ -838,20 +1049,22 @@ pub async fn ingest(app: &App, source: &Source, v: &Value, detailed: bool) -> Re
     let list = playlist(v);
     let category = text(v, "type_name");
     let max_episodes = list.iter().map(|r| r.3).max().unwrap_or(0);
-    let is_tv = max_episodes > 1
-        || [
-            "电视剧",
-            "连续剧",
-            "国产剧",
-            "日韩剧",
-            "欧美剧",
-            "港台剧",
-            "综艺",
-            "动漫",
-            "短剧",
-        ]
-        .iter()
-        .any(|s| category.contains(s));
+    let tv_category = [
+        "电视剧",
+        "连续剧",
+        "国产剧",
+        "日韩剧",
+        "欧美剧",
+        "港台剧",
+        "综艺",
+        "动漫",
+        "短剧",
+    ]
+    .iter()
+    .any(|s| category.contains(s));
+    let movie_category = !tv_category && (category.contains("电影") || category.ends_with('片'));
+    let has_numbered_episode = list.iter().any(|r| episode_number(&r.2).is_some());
+    let is_tv = tv_category || (max_episodes > 1 && (!movie_category || has_numbered_episode));
     let kind = if is_tv { "TV" } else { "Movie" };
     let detail_at = if detailed || !list.is_empty() {
         now()

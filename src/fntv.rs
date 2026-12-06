@@ -99,6 +99,67 @@ async fn authorized_film(app: &App, who: &Identity, id: &str) -> Result<Film> {
     access::require_source(app, &who.user.id, &f.source_id).await?;
     Ok(f)
 }
+async fn latest_work_episode<'a>(
+    app: &App,
+    who: &Identity,
+    work: &identity::Work,
+    f: &Film,
+    eps: &'a [Episode],
+) -> Result<Option<&'a Episode>> {
+    let prior: Option<String> =
+        sqlx::query_scalar("SELECT episode_id FROM progress WHERE user_id=? AND film_id=?")
+            .bind(&who.user.id)
+            .bind(&f.id)
+            .fetch_optional(&app.db)
+            .await?;
+    if let Some(found) = prior
+        .as_deref()
+        .and_then(|id| eps.iter().find(|e| e.id == id))
+    {
+        return Ok(Some(found));
+    }
+    if f.kind == "TV" {
+        let mut allowed_films = Vec::new();
+        for member in identity::members(app, &work.group_key).await? {
+            if access::source_allowed(app, &who.user.id, &member.source_id).await?
+                && catalog::source(app, &member.source_id).await?.active()
+            {
+                allowed_films.push(member.id);
+            }
+        }
+        if !allowed_films.is_empty() {
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT episode_id FROM progress WHERE user_id=",
+            );
+            query.push_bind(&who.user.id).push(" AND film_id IN (");
+            let mut ids = query.separated(",");
+            for id in &allowed_films {
+                ids.push_bind(id);
+            }
+            query.push(") ORDER BY updated_at DESC,authority DESC,film_id LIMIT 1");
+            let latest_id: Option<String> =
+                query.build_query_scalar().fetch_optional(&app.db).await?;
+            if let Some(latest_id) = latest_id {
+                if let Some(found) = eps.iter().find(|e| e.id == latest_id) {
+                    return Ok(Some(found));
+                }
+                if let Ok(latest_ep) = catalog::episode(app, &latest_id).await
+                    && let Some(number) = catalog::episode_number(&latest_ep.title)
+                {
+                    let matched: Vec<_> = eps
+                        .iter()
+                        .filter(|e| catalog::episode_number(&e.title) == Some(number))
+                        .collect();
+                    if matched.len() == 1 {
+                        return Ok(Some(matched[0]));
+                    }
+                }
+            }
+        }
+    }
+    Ok(eps.first())
+}
+
 async fn resolve_episode(app: &App, who: &Identity, id: &str) -> Result<Episode> {
     if let Ok(e) = catalog::episode(app, id).await {
         return Ok(catalog::available(app, &who.user.id, &e.id).await?.0);
@@ -120,29 +181,40 @@ async fn resolve_episode(app: &App, who: &Identity, id: &str) -> Result<Episode>
     }
     let f = authorized_film(app, who, id).await?;
     let f = catalog::detail(app, &who.user.id, &f.id, false).await?;
-    let eps = selected_line_episodes(app, who, id, &f.id).await?;
-    let prior: Option<String> =
-        sqlx::query_scalar("SELECT episode_id FROM progress WHERE user_id=? AND film_id=?")
-            .bind(&who.user.id)
-            .bind(&f.id)
-            .fetch_optional(&app.db)
-            .await?;
     let reference = source_season_info(app, id)
         .await?
         .map(|v| text(&v, "episode_id"));
     if let Some(reference) = reference {
+        let eps = selected_line_episodes(app, who, id, &f.id).await?;
         let e = catalog::available(app, &who.user.id, &reference).await?.0;
         if e.film_id != f.id || !eps.iter().any(|candidate| candidate.id == e.id) {
             return Err(Error::bad("该播放版本已更新，请重新选择来源"));
         }
         return Ok(e);
     }
-    let e = eps
-        .iter()
-        .find(|e| prior.as_deref() == Some(&e.id))
-        .or_else(|| eps.first())
-        .cloned()
-        .ok_or_else(|| Error::bad("该影片没有可识别的播放地址"))?;
+    let work = identity::find(app, id).await?;
+    let eps = if work.is_some() && f.kind == "TV" {
+        work_episodes(app, who, &f).await?
+    } else {
+        selected_line_episodes(app, who, id, &f.id).await?
+    };
+    let e = if let Some(work) = work {
+        latest_work_episode(app, who, &work, &f, &eps)
+            .await?
+            .cloned()
+    } else {
+        let prior: Option<String> =
+            sqlx::query_scalar("SELECT episode_id FROM progress WHERE user_id=? AND film_id=?")
+                .bind(&who.user.id)
+                .bind(&f.id)
+                .fetch_optional(&app.db)
+                .await?;
+        eps.iter()
+            .find(|e| prior.as_deref() == Some(&e.id))
+            .or_else(|| eps.first())
+            .cloned()
+    }
+    .ok_or_else(|| Error::bad("该影片没有可识别的播放地址"))?;
     Ok(catalog::available(app, &who.user.id, &e.id).await?.0)
 }
 async fn selected_line_episodes(
@@ -206,8 +278,12 @@ fn default_line(eps: &[Episode]) -> Option<String> {
 }
 
 /// 原生直链只能交付真实媒体。既没有识别出视频、地址也不是媒体文件形态的非 HLS 线路
-/// 是需要网页解析的播放页或分享页，不作为备选来源；地址像媒体但画质未知的仍排在最后。
-fn deliverable(e: &Episode, info: &probe::MediaInfo) -> bool {
+/// 是需要网页解析的播放页或分享页，不作为备选来源；禁止转发模式下服务端被地区拒绝或
+/// 连接失败的 `.m3u8` 仍保留在菜单末尾，供播放器所在网络直连上游尝试。
+fn deliverable(e: &Episode, info: &probe::MediaInfo, forbid_proxy: bool) -> bool {
+    if forbid_proxy && probe::client_direct_eligible(info, &e.url) {
+        return true;
+    }
     probe::require_available(info).is_ok()
         && (info.kind == "hls" || probe::verified(info) || media_like(e))
 }
@@ -265,10 +341,11 @@ async fn row(
     } else {
         Vec::new()
     };
-    let first = eps
-        .iter()
-        .find(|e| view["progress"]["episode_id"] == e.id)
-        .or_else(|| eps.first());
+    let first = if authorized {
+        latest_work_episode(app, who, &work, f, &eps).await?
+    } else {
+        None
+    };
     let count = eps.len();
     let ep = if authorized { episode.or(first) } else { None };
     let info = ep
@@ -288,6 +365,19 @@ async fn row(
         identity::episode_guid(app, &catalog::film(app, &episode.film_id).await?, episode).await?
     } else {
         work.id.clone()
+    };
+    // 飞牛播放器使用 item.play_item_guid 标识当前播放项并与 episode/list 的 guid 对齐，
+    // 这里必须输出统一单集/作品身份，而不是具体来源的 media_guid，否则选集定位会失配。
+    let play_item_guid = if kind == "Episode" {
+        id.clone()
+    } else if let Some(ep) = ep {
+        if f.kind == "TV" {
+            identity::episode_guid(app, &catalog::film(app, &ep.film_id).await?, ep).await?
+        } else {
+            work.id.clone()
+        }
+    } else {
+        String::new()
     };
     let parent = match kind {
         "Episode" => work.season_id.clone(),
@@ -329,7 +419,7 @@ async fn row(
         "number_of_seasons":if f.kind=="TV"{1}else{0},"number_of_episodes":count,"local_number_of_episodes":count,"local_number_of_seasons":if f.kind=="TV"{1}else{0},
         "can_play":u8::from(view["available"]==true && kind!="Season"),"play_error":text(&view,"unavailable_reason"),
         "parent_guid":parent,"grand_guid":if f.kind=="TV"{work.id.as_str()}else{""},"ancestor_guid":library(&f.kind),"ancestor_name":if f.kind=="TV"{"剧集"}else{"电影"},
-        "ancestor_category":f.kind,"play_item_guid":ep.map(|e|e.id.as_str()).unwrap_or(""),"media_guid":ep.map(|e|e.id.as_str()).unwrap_or(""),
+        "ancestor_category":f.kind,"play_item_guid":play_item_guid,"media_guid":ep.map(|e|e.id.as_str()).unwrap_or(""),
         "duration":info.duration as u64,"logic_type":0,"single_child_guid":"","file_name":ep.map(|e|format!("{}.{}",e.title,if info.kind=="hls"{"m3u8"}else{"mp4"})).unwrap_or_default(),
         "create_time":f.updated_at*1000,"update_time":f.updated_at*1000,"first_air_date":"","last_air_date":"","air_date":"","status":"","douban_id":0,
         "poster_list":if poster.is_empty(){vec![]}else{vec![poster]},"media_stream":{"resolutions":if resolution.is_empty(){vec![]}else{vec![resolution]},"audio_type":null,"color_range_type":[]}}),
@@ -352,7 +442,11 @@ fn quality_rank(info: &probe::MediaInfo) -> (u64, u64) {
 pub(crate) fn quality_label(info: &probe::MediaInfo) -> String {
     let (height, width) = quality_rank(info);
     if height == 0 {
-        return "画质待识别".to_owned();
+        return if probe::client_only(info).is_some() {
+            "客户端直连".to_owned()
+        } else {
+            "画质待识别".to_owned()
+        };
     }
     let quality = probe::quality(info);
     let mut parts = vec![format!("{height}p"), format!("{width} × {height}")];
@@ -543,8 +637,13 @@ pub(crate) async fn source_choices_within(
     // 原生列表一次返回。限制整个发现与识别的时间，慢源不能无限拖住播放界面。
     let deadline = Instant::now() + budget;
     let mut choices = BTreeMap::from([(e.id.clone(), e.clone())]);
+    let discovery_limit = if budget >= Duration::from_secs(6) {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_secs(2)
+    };
     let discovered = timeout_at(
-        (Instant::now() + Duration::from_secs(2)).min(deadline),
+        (Instant::now() + discovery_limit).min(deadline),
         catalog::playback_sources(app, &who.user.id, &current.id, true, refresh),
     )
     .await;
@@ -673,13 +772,17 @@ pub(crate) async fn source_choices_within(
     choices.sort_by(|a, b| {
         (forbidden && info[&a.id].encrypted)
             .cmp(&(forbidden && info[&b.id].encrypted))
+            .then(
+                (forbidden && probe::client_direct_eligible(&info[&a.id], &a.url))
+                    .cmp(&(forbidden && probe::client_direct_eligible(&info[&b.id], &b.url))),
+            )
             .then(quality_rank(&info[&b.id]).cmp(&quality_rank(&info[&a.id])))
             .then_with(|| health_rank(a).cmp(&health_rank(b)))
             .then(a.id.cmp(&b.id))
     });
     for episode in choices {
         let measured = &info[&episode.id];
-        if episode.id != e.id && !deliverable(&episode, measured) {
+        if episode.id != e.id && !deliverable(&episode, measured, forbidden) {
             continue;
         }
         match source_file(app, &who.user.id, &episode, measured).await {
@@ -1340,7 +1443,7 @@ async fn inner(app: &App, request: Request) -> Result<Response> {
             | "/v/api/v1/stream/directLink"
             | "/v/api/v1/play/play"
     ) {
-        if !client_only && probe::client_only(&info).is_some() {
+        if !client_only && probe::client_direct_eligible(&info, &e.url) {
             client_only = native_playback::client_only_delivery(app, &who, &e).await?;
         }
         probe::require_native_available(&info, &e.url, client_only && *app.forbid_proxy.borrow())?;

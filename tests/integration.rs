@@ -6017,13 +6017,27 @@ async fn native_forbidden_proxy_skips_a_rejected_manifest_before_issuing_playbac
     assert_eq!(status, 200);
     assert_eq!(stream["data"]["file_stream"]["guid"], target.id);
     assert!(text(&stream["data"], "playback_notice").contains("HTTP 444"));
+    let qualities = stream["data"]["direct_link_qualities"].as_array().unwrap();
     assert_eq!(
-        stream["data"]["direct_link_qualities"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1,
-        "已确认被上游拒绝的来源不会继续进入菜单"
+        qualities.len(),
+        2,
+        "禁止转发下服务端 444 的 .m3u8 保留在菜单末尾供客户端直连尝试，起播仍自动选已验证来源"
+    );
+    assert_eq!(stream["data"]["direct_link_quality_index"], 0);
+    let fallback_link = url::Url::parse(&text(&qualities[1], "url")).unwrap();
+    let switched = router(h.app.clone(), "/nonexistent")
+        .oneshot(
+            Request::builder()
+                .uri(fallback_link.path())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(switched.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        switched.headers()["location"].to_str().unwrap(),
+        original.url
     );
     assert_eq!(stream["data"]["header"], json!({}));
     assert_eq!(stream["data"]["playback_mode"], "direct");
@@ -7972,4 +7986,429 @@ async fn native_hls_client_record_ids_save_progress_and_remain_isolated_after_sw
             .unwrap()["progress"]["position"],
         10.0
     );
+}
+
+#[tokio::test]
+async fn native_episode_play_item_guid_matches_episode_list_and_resumes_across_sources() {
+    let h = harness().await;
+    let first_source = catalog::sources(&h.app).await.unwrap().remove(0);
+    let base = url::Url::parse(&catalog::episode(&h.app, &h.episode).await.unwrap().url).unwrap();
+    let clear = base.join("/clear.m3u8").unwrap().to_string();
+    let blocked = base.join("/blocked.m3u8").unwrap().to_string();
+    let second_sub = catalog::import(
+        &h.app,
+        &json!({"name":"第二剧集源","content":json!({"api_site":{"tv.b":{"name":"可直链备选源","api":first_source.api}}}).to_string()}),
+    )
+    .await
+    .unwrap();
+    let second_source = catalog::sources(&h.app)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.subscription_id == second_sub)
+        .unwrap();
+    let list_a = (1..=4)
+        .map(|n| format!("第0{n}集${blocked}?ep={n}"))
+        .collect::<Vec<_>>()
+        .join("#");
+    let list_b = (1..=4)
+        .map(|n| format!("第0{n}集${clear}?ep={n}"))
+        .collect::<Vec<_>>()
+        .join("#");
+    let film_a = catalog::ingest(
+        &h.app,
+        &first_source,
+        &json!({"vod_id":9101,"vod_name":"下一集对齐验收","vod_year":"2026","type_name":"电视剧","vod_play_from":"m3u8","vod_play_url":list_a}),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let film_b = catalog::ingest(
+        &h.app,
+        &second_source,
+        &json!({"vod_id":9102,"vod_name":"下一集对齐验收","vod_year":"2026","type_name":"电视剧","vod_play_from":"m3u8","vod_play_url":list_b}),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let eps_a = catalog::episodes(&h.app, &film_a.id).await.unwrap();
+    let eps_b = catalog::episodes(&h.app, &film_b.id).await.unwrap();
+    for ep in &eps_b {
+        cached_native_media(&h, &ep.id, 1920, 1080).await;
+    }
+    playback::set_forbidden(&h.app, true).await.unwrap();
+
+    let (_, seasons) = request(
+        &h,
+        "GET",
+        &format!("/v/api/v1/season/list/{}", film_a.id),
+        json!({}),
+        Some(&h.raw),
+    )
+    .await;
+    let season_guid = text(&seasons["data"][0], "guid");
+    let (_, ep_list) = request(
+        &h,
+        "GET",
+        &format!("/v/api/v1/episode/list/{season_guid}"),
+        json!({}),
+        Some(&h.raw),
+    )
+    .await;
+    let rows = ep_list["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for (idx, row) in rows.iter().enumerate() {
+        let g = text(row, "guid");
+        assert_ne!(g, eps_a[idx].id);
+        assert_eq!(
+            text(row, "play_item_guid"),
+            g,
+            "episode/list 每集的 play_item_guid 必须与统一 guid 一致"
+        );
+    }
+    let canonical_ep3 = text(&rows[2], "guid");
+
+    // 播放第 3 集，触发从 444 源 A 自动切换到可用源 B 后，play/info 的 item.play_item_guid 仍必须等于统一第 3 集 guid。
+    let (status, info) = request(
+        &h,
+        "POST",
+        "/v/api/v1/play/info",
+        json!({"item_guid": canonical_ep3}),
+        Some(&h.raw),
+    )
+    .await;
+    assert_eq!(status, 200, "{info}");
+    assert_eq!(text(&info["data"], "guid"), canonical_ep3);
+    assert_eq!(text(&info["data"]["item"], "guid"), canonical_ep3);
+    assert_eq!(
+        text(&info["data"]["item"], "play_item_guid"),
+        canonical_ep3,
+        "play/info 的 item.play_item_guid 必须与 episode/list 的 guid 匹配，不能退回具体来源的 media_guid"
+    );
+    assert_eq!(text(&info["data"], "media_guid"), eps_b[2].id);
+
+    // 模拟在源 B 第 3 集留下观看进度，而源 A 自身没有任何进度；从作品/季入口读取仍应定位到第 3 集而非第 1 集。
+    sqlx::query("INSERT INTO progress VALUES(?,?,?,?,?,?,?)")
+        .bind(&h.who.user.id)
+        .bind(&film_b.id)
+        .bind(&eps_b[2].id)
+        .bind(120.0)
+        .bind(1800.0)
+        .bind(1_i64)
+        .bind(now())
+        .execute(&h.app.db)
+        .await
+        .unwrap();
+    let (_, item_a) = request(
+        &h,
+        "GET",
+        &format!("/v/api/v1/item/{}", film_a.id),
+        json!({}),
+        Some(&h.raw),
+    )
+    .await;
+    assert_eq!(
+        text(&item_a["data"], "play_item_guid"),
+        canonical_ep3,
+        "跨源进度在作品入口也应定位到最近观看的第 3 集，而不是回退第 1 集"
+    );
+    let (_, from_season) = request(
+        &h,
+        "POST",
+        "/v/api/v1/play/info",
+        json!({"item_guid": season_guid}),
+        Some(&h.raw),
+    )
+    .await;
+    assert_eq!(text(&from_season["data"], "guid"), canonical_ep3);
+    assert_eq!(from_season["data"]["item"]["episode_number"], 3);
+}
+
+#[tokio::test]
+async fn native_client_direct_menu_switches_to_server_blocked_and_disconnected_sources() {
+    let h = harness().await;
+    let first_source = catalog::sources(&h.app).await.unwrap().remove(0);
+    let base = url::Url::parse(&catalog::episode(&h.app, &h.episode).await.unwrap().url).unwrap();
+    let clear = base.join("/clear.m3u8").unwrap().to_string();
+    let blocked = base.join("/blocked.m3u8").unwrap().to_string();
+    let missing = base.join("/missing.m3u8").unwrap().to_string();
+
+    // 模拟上游 nginx 444 直接断开 TCP 连接而不返回 HTTP 状态码。
+    let drop_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let drop_addr = drop_listener.local_addr().unwrap();
+    let drop_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = drop_listener.accept().await {
+            drop(stream);
+        }
+    });
+    let dropped_url = format!("http://{drop_addr}/disconnect.m3u8");
+
+    let mk_source = |key: &str, name: &str| json!({"name":name,"content":json!({"api_site":{key:{"name":name,"api":first_source.api}}}).to_string()});
+    let sub_unprobed = catalog::import(&h.app, &mk_source("unprobed.b", "未探测444源"))
+        .await
+        .unwrap();
+    let sub_drop = catalog::import(&h.app, &mk_source("drop.c", "断连源"))
+        .await
+        .unwrap();
+    let sub_missing = catalog::import(&h.app, &mk_source("missing.d", "失效404源"))
+        .await
+        .unwrap();
+    let sources = catalog::sources(&h.app).await.unwrap();
+    let src_unprobed = sources
+        .iter()
+        .find(|s| s.subscription_id == sub_unprobed)
+        .unwrap()
+        .clone();
+    let src_drop = sources
+        .iter()
+        .find(|s| s.subscription_id == sub_drop)
+        .unwrap()
+        .clone();
+    let src_missing = sources
+        .iter()
+        .find(|s| s.subscription_id == sub_missing)
+        .unwrap()
+        .clone();
+
+    let film_ok = catalog::ingest(
+        &h.app,
+        &first_source,
+        &json!({"vod_id":9201,"vod_name":"直连切换验收","vod_year":"2026","type_name":"电影","vod_play_from":"m3u8","vod_play_url":format!("正片${clear}")}),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let film_unprobed = catalog::ingest(
+        &h.app,
+        &src_unprobed,
+        &json!({"vod_id":9202,"vod_name":"直连切换验收","vod_year":"2026","type_name":"电影","vod_play_from":"m3u8","vod_play_url":format!("HD中字${blocked}")}),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let film_drop = catalog::ingest(
+        &h.app,
+        &src_drop,
+        &json!({"vod_id":9203,"vod_name":"直连切换验收","vod_year":"2026","type_name":"电影","vod_play_from":"m3u8","vod_play_url":format!("1080P${dropped_url}")}),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let film_missing = catalog::ingest(
+        &h.app,
+        &src_missing,
+        &json!({"vod_id":9204,"vod_name":"直连切换验收","vod_year":"2026","type_name":"电影","vod_play_from":"m3u8","vod_play_url":format!("正片${missing}")}),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let ep_ok = catalog::episodes(&h.app, &film_ok.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let ep_unprobed = catalog::episodes(&h.app, &film_unprobed.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let ep_drop = catalog::episodes(&h.app, &film_drop.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let ep_missing = catalog::episodes(&h.app, &film_missing.id)
+        .await
+        .unwrap()
+        .remove(0);
+
+    cached_native_media(&h, &ep_ok.id, 1920, 1080).await;
+    cache_native_client_direct_probe(&h, &ep_drop, "上游连接、读取或证书验证失败", false).await;
+    cache_native_client_direct_probe(&h, &ep_missing, "媒体探测返回 HTTP 404", false).await;
+    // 占住后台画质探测槽，保证未探测的 444 源以冷启动未探测状态进入菜单。
+    let _hold_bg = h.app.source_quality_slots.acquire().await.unwrap();
+    playback::set_forbidden(&h.app, true).await.unwrap();
+
+    let (status, stream) = request(
+        &h,
+        "POST",
+        "/v/api/v1/stream",
+        json!({"media_guid": ep_ok.id}),
+        Some(&h.raw),
+    )
+    .await;
+    assert_eq!(status, 200, "{stream}");
+    let qualities = stream["data"]["direct_link_qualities"].as_array().unwrap();
+    let labels: Vec<String> = qualities.iter().map(|q| text(q, "resolution")).collect();
+    assert_eq!(
+        qualities.len(),
+        3,
+        "正常源、未探测444源和断连源均应在菜单中，404 失效源必须排除：{labels:?}"
+    );
+    assert!(!labels.iter().any(|l| l.contains("失效404源")));
+    assert_eq!(stream["data"]["direct_link_quality_index"], 0);
+
+    // 切换到断连源与未探测 444 源，均应 307 直连上游且不放行带登录头的请求。
+    for (label, expected_url) in [("断连源", &ep_drop.url), ("未探测444源", &ep_unprobed.url)]
+    {
+        let q = qualities
+            .iter()
+            .find(|q| text(q, "resolution").contains(label))
+            .unwrap();
+        let link = url::Url::parse(&text(q, "url")).unwrap();
+        let resp = router(h.app.clone(), "/nonexistent")
+            .oneshot(
+                Request::builder()
+                    .uri(link.path())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::TEMPORARY_REDIRECT,
+            "{label} 应走 307 客户端直连"
+        );
+        assert_eq!(resp.headers()["location"].to_str().unwrap(), expected_url);
+
+        let authed = router(h.app.clone(), "/nonexistent")
+            .oneshot(
+                Request::builder()
+                    .uri(link.path())
+                    .header("authorization", format!("Bearer {}", h.raw))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::FORBIDDEN);
+        assert!(!authed.headers().contains_key("location"));
+    }
+
+    drop_task.abort();
+}
+
+#[tokio::test]
+async fn source_switch_matches_movie_quality_labels_and_episode_suffixes_without_guessing_extras() {
+    let h = harness().await;
+    let source = catalog::sources(&h.app).await.unwrap().remove(0);
+    let second_sub = catalog::import(
+        &h.app,
+        &json!({"name":"匹配验收第二源","content":json!({"api_site":{"match.b":{"name":"第二源","api":source.api}}}).to_string()}),
+    )
+    .await
+    .unwrap();
+    let second = catalog::sources(&h.app)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.subscription_id == second_sub)
+        .unwrap();
+
+    // 1. 电影：正片 <-> HD中字 / 1080P蓝光 / 唯一单集线路均可匹配；预告、花絮、多版本剪辑不匹配。
+    let movie_a = catalog::ingest(
+        &h.app,
+        &source,
+        &json!({"vod_id":9301,"vod_name":"匹配电影","vod_year":"2026","type_name":"电影","vod_play_from":"line1","vod_play_url":"正片$https://example.com/m1.m3u8"}),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let movie_ep_a = catalog::episodes(&h.app, &movie_a.id)
+        .await
+        .unwrap()
+        .remove(0);
+
+    for (vod_id, list, should_match, expected_title) in [
+        (9302, "HD中字$https://example.com/hd.m3u8", true, "HD中字"),
+        (
+            9303,
+            "预告片$https://example.com/pv.m3u8#1080P蓝光$https://example.com/1080p.m3u8",
+            true,
+            "1080P蓝光",
+        ),
+        (9304, "预告片$https://example.com/pv.m3u8", false, ""),
+        (
+            9305,
+            "国语$https://example.com/cn.m3u8#粤语$https://example.com/hk.m3u8",
+            false,
+            "",
+        ),
+        (9306, "导演剪辑版$https://example.com/dc.m3u8", false, ""),
+    ] {
+        let movie_b = catalog::ingest(
+            &h.app,
+            &second,
+            &json!({"vod_id":vod_id,"vod_name":"匹配电影","vod_year":"2026","type_name":"电影","vod_play_from":"line2","vod_play_url":list}),
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let hint = catalog::switch_episode_hint(
+            &h.app,
+            &h.who.user.id,
+            &movie_b.id,
+            &movie_a.id,
+            &movie_ep_a.id,
+            None,
+            0.0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hint["matched"], should_match, "电影用例 {vod_id}: {hint}");
+        if should_match {
+            assert_eq!(hint["episode_title"], expected_title);
+        }
+    }
+
+    // 2. 剧集：安全后缀（完结/中字/HD）与 01集/S01E01 正常匹配；上下集/合集/加长版/跨季 S02E01 不误匹配。
+    let tv_a = catalog::ingest(
+        &h.app,
+        &source,
+        &json!({"vod_id":9310,"vod_name":"匹配剧集","vod_year":"2026","type_name":"电视剧","vod_play_from":"line1","vod_play_url":"第01集$https://example.com/1.m3u8"}),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let tv_ep_a = catalog::episodes(&h.app, &tv_a.id).await.unwrap().remove(0);
+
+    for (vod_id, list, should_match) in [
+        (9311, "第01集完结$https://example.com/a.m3u8", true),
+        (9312, "第1集(中字)$https://example.com/b.m3u8", true),
+        (9313, "01集 HD$https://example.com/c.m3u8", true),
+        (9314, "S01E01$https://example.com/d.m3u8", true),
+        (9315, "第01集上$https://example.com/e.m3u8", false),
+        (9316, "第01集(加长版)$https://example.com/f.m3u8", false),
+        (9317, "S02E01$https://example.com/g.m3u8", false),
+    ] {
+        let tv_b = catalog::ingest(
+            &h.app,
+            &second,
+            &json!({"vod_id":vod_id,"vod_name":"匹配剧集","vod_year":"2026","type_name":"电视剧","vod_play_from":"line2","vod_play_url":list}),
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let hint = catalog::switch_episode_hint(
+            &h.app,
+            &h.who.user.id,
+            &tv_b.id,
+            &tv_a.id,
+            &tv_ep_a.id,
+            None,
+            0.0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hint["matched"], should_match, "剧集用例 {vod_id}: {hint}");
+    }
 }

@@ -31,7 +31,7 @@ pub(crate) fn image_segment(url: &url::Url) -> bool {
             .unwrap_or("")
             .to_ascii_lowercase()
             .as_str(),
-        "png" | "jpg" | "jpeg" | "gif"
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
     )
 }
 
