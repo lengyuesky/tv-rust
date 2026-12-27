@@ -71,7 +71,7 @@ pub async fn require_source(app: &App, user: &str, source: &str) -> Result<()> {
 }
 
 pub async fn sources(app: &App, user: &str) -> Result<Vec<Source>> {
-    Ok(sqlx::query_as(
+    let mut sources = sqlx::query_as(
         "SELECT s.* FROM sources s JOIN subscriptions sub ON sub.id=s.subscription_id \
          JOIN users u ON u.id=? WHERE u.disabled=0 AND sub.removed_at=0 AND \
          (u.admin=1 OR sub.all_users=1 OR EXISTS(SELECT 1 FROM subscription_users su \
@@ -79,7 +79,9 @@ pub async fn sources(app: &App, user: &str) -> Result<Vec<Source>> {
     )
     .bind(user)
     .fetch_all(&app.db)
-    .await?)
+    .await?;
+    crate::sources::mark_ready(app, &mut sources).await;
+    Ok(sources)
 }
 
 pub async fn write_usage(

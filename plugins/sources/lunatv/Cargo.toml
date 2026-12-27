@@ -1,0 +1,21 @@
+[package]
+name = "tv-plugin-lunatv"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync"] }
+url = "2"
+tv-plugin-proto = { path = "../../../crates/tv-plugin-proto" }
+tv-plugin-sdk = { path = "../../../crates/tv-plugin-sdk" }
+
+[dev-dependencies]
+reqwest = { version = "0.13", features = ["json"] }
+tempfile = "3"
+tokio = { version = "1", features = ["net", "process", "time"] }

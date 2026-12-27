@@ -8,6 +8,8 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use tower::ServiceExt;
+use tower_http::services::ServeFile;
 
 pub async fn handle(State(app): State<App>, request: Request) -> Response {
     inner(&app, request)
@@ -75,8 +77,16 @@ async fn inner(app: &App, request: Request) -> Result<Response> {
             .into_owned()
             .collect();
     if path == "/api/health" {
+        let plugins = app
+            .plugins
+            .statuses()
+            .await
+            .into_iter()
+            .filter(|entry| matches!(entry.id.as_str(), "lunatv" | "fntv"))
+            .map(|entry| (entry.id, json!(entry.status)))
+            .collect::<serde_json::Map<_, _>>();
         return Ok(json_response(
-            json!({"ok":true,"version":env!("CARGO_PKG_VERSION"),"build_revision":build_revision()}),
+            json!({"ok":true,"version":env!("CARGO_PKG_VERSION"),"build_revision":build_revision(),"plugins":plugins}),
         ));
     }
     if path == "/api/status" {
@@ -88,6 +98,7 @@ async fn inner(app: &App, request: Request) -> Result<Response> {
         ));
     }
     let mut value = json!({});
+    let mut upload = None;
     if !matches!(method, Method::GET | Method::HEAD) {
         if headers.get("x-tv-request").and_then(|v| v.to_str().ok()) != Some("1") {
             return Err(Error::denied("缺少同源请求标记"));
@@ -105,10 +116,23 @@ async fn inner(app: &App, request: Request) -> Result<Response> {
                 return Err(Error::denied("不允许跨站修改"));
             }
         }
-        let bytes = to_bytes(request.into_body(), 4 * 1024 * 1024)
+        let binary = path == "/api/plugins/preview"
+            && method == Method::POST
+            && headers
+                .get("content-type")
+                .is_some_and(|value| value == "application/octet-stream");
+        let limit = if binary {
+            auth::identity(app, &headers).await?.admin()?;
+            crate::plugin_store::UPLOAD_LIMIT
+        } else {
+            4 * 1024 * 1024
+        };
+        let bytes = to_bytes(request.into_body(), limit)
             .await
             .map_err(|_| Error::bad("请求体过大"))?;
-        if !bytes.is_empty() {
+        if binary {
+            upload = Some(bytes);
+        } else if !bytes.is_empty() {
             value = serde_json::from_slice(&bytes).map_err(|_| Error::bad("请求不是有效 JSON"))?;
         }
     }
@@ -130,6 +154,10 @@ async fn inner(app: &App, request: Request) -> Result<Response> {
         return Ok(r);
     }
     let who = auth::identity(app, &headers).await?;
+    if path == "/api/plugins" || path.starts_with("/api/plugins/") {
+        let result = crate::plugin_store::request(app, &who, method, &path, value, upload).await?;
+        return Ok(json_response(result));
+    }
     match (method.as_str(), path.as_str()) {
         ("GET", "/api/me") => {
             return Ok(json_response(
@@ -249,23 +277,27 @@ async fn inner(app: &App, request: Request) -> Result<Response> {
             who.admin()?;
             let dir = app.data_dir.join("backups");
             tokio::fs::create_dir_all(&dir).await?;
-            let name = format!("tv-rust-{}-{}.sqlite", now(), &random()[..8]);
-            let target = dir.join(&name);
-            sqlx::query("VACUUM INTO ?")
-                .bind(target.to_string_lossy().as_ref())
-                .execute(&app.db)
-                .await?;
-            let data = tokio::fs::read(&target).await?;
-            tokio::fs::remove_file(target).await?;
-            return Ok(Response::builder()
-                .header("content-type", "application/vnd.sqlite3")
-                .header(
-                    "content-disposition",
-                    format!("attachment; filename=\"{name}\""),
-                )
-                .header("cache-control", "no-store")
-                .body(Body::from(data))
-                .unwrap());
+            let (suffix, mime) = match query.get("format").map(String::as_str) {
+                None | Some("sqlite") => ("sqlite", "application/vnd.sqlite3"),
+                Some("tar.gz") => ("tar.gz", "application/gzip"),
+                _ => return Err(Error::bad("备份格式无效")),
+            };
+            let name = format!("tv-rust-{}-{}.{suffix}", now(), &random()[..8]);
+            let file = crate::backup::create(app, &dir, suffix == "tar.gz").await?;
+            // ServeFile 打开文件后即可释放临时路径，下载中断时也会关闭文件。
+            let mut response = ServeFile::new(file.path())
+                .oneshot(Request::new(Body::empty()))
+                .await
+                .unwrap()
+                .map(Body::new);
+            let headers = response.headers_mut();
+            headers.insert("content-type", mime.parse().unwrap());
+            headers.insert(
+                "content-disposition",
+                format!("attachment; filename=\"{name}\"").parse().unwrap(),
+            );
+            headers.insert("cache-control", "no-store".parse().unwrap());
+            return Ok(response);
         }
         _ => {}
     }
@@ -362,11 +394,19 @@ async fn inner(app: &App, request: Request) -> Result<Response> {
             let enabled = value["enabled"]
                 .as_bool()
                 .ok_or_else(|| Error::bad("源状态无效"))?;
-            sqlx::query("UPDATE sources SET enabled=? WHERE id=?")
+            let changed = sqlx::query("UPDATE sources SET enabled=? WHERE id=?")
                 .bind(enabled)
                 .bind(id)
                 .execute(&app.db)
                 .await?;
+            if changed.rows_affected() == 0 {
+                return Err(Error::missing());
+            }
+            if !enabled {
+                app.instances.forget(&[(*id).to_owned()]).await;
+            }
+            app.access_changes
+                .send_modify(|revision| *revision = revision.wrapping_add(1));
         }
         ["films", id] if method == Method::GET => {
             let f = catalog::film(app, id).await?;

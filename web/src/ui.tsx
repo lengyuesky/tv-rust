@@ -1,5 +1,32 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AlertCircle, Check, X } from "lucide-react";
+import { AlertCircle, Check, Loader2, X } from "lucide-react";
+
+export function Notice({
+  children,
+  kind = "info",
+}: {
+  children: React.ReactNode;
+  kind?: string;
+}) {
+  return (
+    <div
+      className={`notice ${kind}`}
+      role={kind === "error" ? "alert" : undefined}
+    >
+      <AlertCircle size={17} />
+      <span>{children}</span>
+    </div>
+  );
+}
+
+export function Busy() {
+  return (
+    <div className="loading" role="status">
+      <Loader2 className="spin" size={23} />
+      正在加载…
+    </div>
+  );
+}
 
 // 隐私模式或被禁用的存储会抛出异常，本地偏好读写失败时退回默认值。
 export const store = {

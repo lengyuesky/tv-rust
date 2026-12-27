@@ -41,6 +41,9 @@ pub(crate) async fn await_preparation<T: Clone>(mut pending: Preparation<T>) -> 
 #[derive(Debug)]
 pub struct Error(pub StatusCode, pub String);
 impl Error {
+    pub fn unavailable(s: impl Into<String>) -> Self {
+        Self(StatusCode::SERVICE_UNAVAILABLE, s.into())
+    }
     pub fn bad(s: impl Into<String>) -> Self {
         Self(StatusCode::BAD_REQUEST, s.into())
     }
@@ -129,6 +132,10 @@ pub struct App(pub Arc<Inner>);
 pub struct Inner {
     pub db: SqlitePool,
     pub data_dir: PathBuf,
+    pub plugins: crate::plugin::PluginManager,
+    pub(crate) gateway: crate::gateway::Gateway,
+    pub(crate) instances: crate::sources::Instances,
+    pub(crate) plugin_store: crate::plugin_store::Store,
     pub forbid_proxy: watch::Sender<bool>,
     pub access_changes: watch::Sender<u64>,
     pub allow_private: bool,
@@ -148,6 +155,8 @@ pub struct Inner {
     pub login_budget: Mutex<HashMap<String, (i64, usize)>>,
     pub refresh_lock: tokio::sync::Mutex<()>,
     pub native_switch_lock: tokio::sync::Mutex<()>,
+    /// 片尾重播只接受正在等待的分片请求之后到达的同一 SDK 上报。
+    pub(crate) native_replays: tokio::sync::broadcast::Sender<(String, String)>,
 }
 impl std::ops::Deref for App {
     type Target = Inner;
@@ -157,6 +166,18 @@ impl std::ops::Deref for App {
 }
 impl App {
     pub async fn new(dir: PathBuf, allow_private: bool, public_url: String) -> Result<Self> {
+        let app = Self::open(dir, allow_private, public_url).await?;
+        crate::plugin_store::recover_on_startup(&app.data_dir)?;
+        app.gateway.listen(&app).await?;
+        app.plugins.start().await.map_err(|e| {
+            tracing::error!(error = %e, "插件管理器启动失败");
+            Error::unavailable("无法启动插件管理器")
+        })?;
+        Ok(app)
+    }
+
+    /// 数据库维护命令使用此入口，避免运行插件或占用服务端套接字。
+    pub async fn open(dir: PathBuf, allow_private: bool, public_url: String) -> Result<Self> {
         tokio::fs::create_dir_all(&dir).await?;
         let db = SqlitePoolOptions::new()
             .max_connections(6)
@@ -169,14 +190,15 @@ impl App {
                     .busy_timeout(Duration::from_secs(10)),
             )
             .await?;
+        // 服务和维护命令可能同时首次打开数据库。拿到写锁后再读版本，整批迁移原子提交。
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::raw_sql(include_str!("../migrations/0001.sql"))
-            .execute(&db)
+            .execute(&mut *tx)
             .await?;
         let schema: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&db)
+            .fetch_one(&mut *tx)
             .await?;
         if schema < 2 {
-            let mut tx = db.begin().await?;
             sqlx::raw_sql(include_str!("../migrations/0002.sql"))
                 .execute(&mut *tx)
                 .await?;
@@ -198,59 +220,38 @@ impl App {
                     .execute(&mut *tx)
                     .await?;
             }
-            sqlx::query("PRAGMA user_version=2")
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
         }
-        if schema < 3 {
-            let mut tx = db.begin().await?;
-            sqlx::raw_sql(include_str!("../migrations/0003.sql"))
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("PRAGMA user_version=3")
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
+        for (version, migration) in [
+            (3, include_str!("../migrations/0003.sql")),
+            (4, include_str!("../migrations/0004.sql")),
+            (5, include_str!("../migrations/0005.sql")),
+            (6, include_str!("../migrations/0006.sql")),
+            (7, include_str!("../migrations/0007.sql")),
+        ] {
+            if schema < version {
+                sqlx::raw_sql(migration).execute(&mut *tx).await?;
+            }
         }
-        if schema < 4 {
-            let mut tx = db.begin().await?;
-            sqlx::raw_sql(include_str!("../migrations/0004.sql"))
+        if schema < 7 {
+            sqlx::query("PRAGMA user_version=7")
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("PRAGMA user_version=4")
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
         }
-        if schema < 5 {
-            let mut tx = db.begin().await?;
-            sqlx::raw_sql(include_str!("../migrations/0005.sql"))
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("PRAGMA user_version=5")
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-        }
-        if schema < 6 {
-            let mut tx = db.begin().await?;
-            sqlx::raw_sql(include_str!("../migrations/0006.sql"))
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("PRAGMA user_version=6")
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-        }
+        tx.commit().await?;
         let blocked: String =
             sqlx::query_scalar("SELECT value FROM settings WHERE key='forbid_proxy'")
                 .fetch_one(&db)
                 .await?;
         let (policy, _) = watch::channel(blocked == "true");
+        let plugins = crate::plugin::PluginManager::new(&dir, allow_private, db.clone())
+            .map_err(|_| Error::unavailable("无法初始化插件运行目录"))?;
         Ok(Self(Arc::new(Inner {
             db,
             data_dir: dir,
+            plugins,
+            gateway: Default::default(),
+            instances: Default::default(),
+            plugin_store: Default::default(),
             forbid_proxy: policy,
             access_changes: watch::channel(0).0,
             allow_private,
@@ -267,6 +268,7 @@ impl App {
             login_budget: Mutex::new(HashMap::new()),
             refresh_lock: tokio::sync::Mutex::new(()),
             native_switch_lock: tokio::sync::Mutex::new(()),
+            native_replays: tokio::sync::broadcast::channel(32).0,
         })))
     }
     pub async fn cache_get(&self, key: &str) -> Result<Option<serde_json::Value>> {

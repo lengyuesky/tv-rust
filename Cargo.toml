@@ -1,3 +1,8 @@
+[workspace]
+members = ["crates/*", "plugins/sources/*", "plugins/services/*"]
+default-members = [".", "crates/*", "plugins/sources/*", "plugins/services/*"]
+resolver = "3"
+
 [package]
 name = "tv-rust"
 version = "0.1.0"
@@ -8,30 +13,38 @@ repository = "https://github.com/lengyuesky/tv-rust"
 
 [dependencies]
 aes = "0.8"
+aes-gcm = "0.10"
 anyhow = "1"
 argon2 = "0.6"
 async-stream = "0.3"
 axum = { version = "0.8", features = ["macros"] }
 bs58 = "0.5"
 bytes = "1"
+flate2 = "1"
 futures-util = "0.3"
+hex = "0.4"
 rand = "0.10"
 regex = "1"
 reqwest = { version = "0.13", features = ["json", "query", "stream", "gzip", "brotli", "deflate", "zstd"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
 sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "macros"] }
+subtle = "2"
 tempfile = "3"
+tar = { version = "0.4", default-features = false }
 tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["fs", "compression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tv-plugin-proto = { path = "crates/tv-plugin-proto" }
 url = "2"
 
 [dev-dependencies]
 http-body-util = "0.1"
-tower = { version = "0.5", features = ["util"] }
+tv-plugin-lunatv = { path = "plugins/sources/lunatv" }
 
 [profile.release]
 lto = "thin"

@@ -1,0 +1,19 @@
+{
+  "index": 1,
+  "plugins": [
+    {
+      "id": "lunatv",
+      "kind": "source",
+      "name": "LunaTV 影视源",
+      "description": "兼容 api_site / MacCMS JSON API 的影视源适配器",
+      "versions": []
+    },
+    {
+      "id": "fntv",
+      "kind": "service",
+      "name": "飞牛播放器服务",
+      "description": "飞牛播放器协议适配服务",
+      "versions": []
+    }
+  ]
+}

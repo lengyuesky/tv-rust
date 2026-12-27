@@ -23,7 +23,9 @@ base="http://127.0.0.1:$port"
 curl --fail --silent --show-error --retry 30 --retry-all-errors --retry-delay 1 \
   --retry-max-time 60 --connect-timeout 2 --max-time 5 \
   --output "$work/health.json" "$base/api/health"
-jq -e '.ok == true' "$work/health.json"
+jq -e '.ok == true and .plugins.lunatv == "ready" and .plugins.fntv == "ready"' "$work/health.json"
+curl --fail --silent --show-error --max-time 5 "$base/v/api/v1/sys/version" \
+  | jq -e '.code == 0 and .data.serverName == "TV Rust" and (.data.version | type) == "string"'
 curl --fail --silent --show-error --max-time 5 "$base/api/status" | jq -e '.initialized == false'
 curl --fail --silent --show-error --max-time 5 "$base/" > "$work/index.html"
 [[ "$(<"$work/index.html")" == *'id="root"'* ]]

@@ -41,6 +41,7 @@ import {
 } from "lucide-react";
 import "./style.css";
 import { api } from "./api";
+import { FntvStatus, PluginsPage } from "./plugins";
 import { Poster } from "./poster";
 import { mergeSearchItems } from "./search";
 import {
@@ -50,8 +51,10 @@ import {
 } from "./image-source";
 import { PreferencesContext } from "./preferences";
 import {
+  Busy,
   Confirm,
   Modal,
+  Notice,
   SkeletonCards,
   Toasts,
   clearToasts,
@@ -114,20 +117,6 @@ function useRoute() {
   }, []);
   return navigation;
 }
-function Notice({
-  children,
-  kind = "info",
-}: {
-  children: React.ReactNode;
-  kind?: string;
-}) {
-  return (
-    <div className={`notice ${kind}`}>
-      <AlertCircle size={17} />
-      <span>{children}</span>
-    </div>
-  );
-}
 function Empty({
   title,
   children,
@@ -145,14 +134,6 @@ function Empty({
       <h3>{title}</h3>
       <p>{children}</p>
       {action}
-    </div>
-  );
-}
-function Busy() {
-  return (
-    <div className="loading">
-      <Loader2 className="spin" size={23} />
-      正在加载…
     </div>
   );
 }
@@ -2390,6 +2371,7 @@ function SettingsPage({
   const tabs = me.user.admin
     ? [
         ["sources", "订阅与视频源"],
+        ["plugins", "插件管理"],
         ["images", "封面设置"],
         ["playback", "播放设置"],
         ["users", "家庭账号"],
@@ -2453,8 +2435,10 @@ function SettingsPage({
     }
   }, [me.user.admin]);
   useEffect(() => {
-    void load().catch((e) => setError(e.message));
-  }, [load]);
+    if (tab === "sources" || tab === "users") {
+      void load().catch((e) => setError(e.message));
+    }
+  }, [load, tab]);
   const action = async (fn: () => Promise<unknown>, success = "已保存") => {
     if (actionBusy.current) return;
     actionBusy.current = true;
@@ -2478,10 +2462,14 @@ function SettingsPage({
       refreshMe();
     });
   const connection = me.public_url || location.origin;
-  const keyword = sourceFilter.trim().toLowerCase();
+  const canFilterSources = data?.sources.length > 8;
+  const keyword = canFilterSources ? sourceFilter.trim().toLowerCase() : "";
   const visibleSources: Obj[] = (data?.sources || []).filter(
     (s: Obj) =>
-      !keyword || `${s.name} ${s.source_key}`.toLowerCase().includes(keyword),
+      !keyword ||
+      `${s.name} ${s.source_key} ${s.plugin_id || ""}`
+        .toLowerCase()
+        .includes(keyword),
   );
   return (
     <>
@@ -2499,7 +2487,7 @@ function SettingsPage({
               go("/settings/" + id);
               setError("");
               clearToasts();
-              if (me.user.admin && (id === "sources" || id === "users")) {
+              if (tab === id && (id === "sources" || id === "users")) {
                 void load().catch((error) => setError(error.message));
               }
             }}
@@ -2512,6 +2500,7 @@ function SettingsPage({
       {error && !importing && !editingUsage && (
         <Notice kind="error">{error}</Notice>
       )}
+      {tab === "plugins" && me.user.admin && <PluginsPage />}
       {tab === "sources" && me.user.admin && (
         <>
           <div className="section-title">
@@ -2621,19 +2610,19 @@ function SettingsPage({
                     / {data.sources.length}
                   </span>
                 </h2>
-                {data.sources.length > 8 && (
+                {canFilterSources && (
                   <input
                     className="source-filter"
                     type="search"
                     aria-label="筛选视频源"
-                    placeholder="筛选视频源名称"
+                    placeholder="源名称或插件"
                     value={sourceFilter}
                     onChange={(event) => setSourceFilter(event.target.value)}
                   />
                 )}
               </div>
               {!visibleSources.length && (
-                <p className="muted small">没有名称匹配的视频源。</p>
+                <p className="muted small">没有匹配的视频源。</p>
               )}
               <div className="source-table">
                 {visibleSources.map((s: Obj) => (
@@ -2647,9 +2636,30 @@ function SettingsPage({
                           )?.name
                         }{" "}
                         · {s.source_key}
+                        {s.plugin_id && (
+                          <>
+                            {" "}
+                            ·{" "}
+                            <a
+                              className="source-plugin"
+                              href="#/settings/plugins"
+                            >
+                              插件 {s.plugin_id}
+                            </a>
+                          </>
+                        )}
                       </small>
                       {s.note && <small>{s.note}</small>}
-                      <SourceHealthBadge health={s.health} />
+                      {s.plugin_ready === false ? (
+                        <a
+                          href="#/settings/plugins"
+                          className="source-health unreachable"
+                        >
+                          插件未就绪，查看状态
+                        </a>
+                      ) : (
+                        <SourceHealthBadge health={s.health} />
+                      )}
                     </div>
                     <span className="muted small">
                       {!s.present
@@ -2900,6 +2910,7 @@ function SettingsPage({
               <MonitorPlay size={25} />
             </div>
             <h3>连接飞牛播放器</h3>
+            <FntvStatus admin={me.user.admin} />
             <p>在飞牛中添加服务器，填写下面的地址，并使用当前账号登录。</p>
             <div className="copy-value">
               <code>{connection}</code>
@@ -2938,15 +2949,22 @@ function SettingsPage({
               </div>
               <h3>备份你的放映室</h3>
               <p>
-                下载一致性数据库快照，包含账号、配置、收藏、历史和播放日志。
+                归档包含账号、订阅、收藏、历史和播放日志。有私密插件配置时会一并保存密钥，请妥善保管。
               </p>
-              <a className="outline button-link" href="/api/backup">
+              <a
+                className="outline button-link"
+                href="/api/backup?format=tar.gz"
+              >
                 <Download size={16} />
-                下载数据备份
+                下载备份归档
               </a>
               <p className="small muted">
-                恢复时停止容器，用备份替换数据卷中的 tv.sqlite，并移除旧的
-                WAL/SHM 文件后启动。详细步骤见项目 README。
+                也可
+                <a className="inline-action" href="/api/backup">
+                  仅下载 SQLite 快照
+                </a>
+                ，密钥需另存。恢复时请先停止服务，按 README
+                还原数据库和配套密钥，再装回自定义插件。
               </p>
             </div>
           )}
@@ -3015,7 +3033,10 @@ function SettingsPage({
           >
             <span className="eyebrow">ADD YOUR SOURCE</span>
             <h2>导入配置订阅</h2>
-            <p>支持 LunaTV 配置格式，自动识别 JSON 和 Base58。</p>
+            <p>
+              自动识别 JSON 和 Base58。默认使用 LunaTV，其他影视源请在 api_site
+              条目中指定 plugin 和 fields。
+            </p>
             <label>
               订阅名称
               <input

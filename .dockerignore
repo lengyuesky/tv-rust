@@ -1,7 +1,10 @@
 .git
 .github
 target
+**/target
 data
+backups
+**/plugin.key
 tmp
 docs
 tests

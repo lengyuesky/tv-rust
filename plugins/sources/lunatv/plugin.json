@@ -1,0 +1,30 @@
+{
+  "id": "lunatv",
+  "name": "LunaTV 影视源",
+  "version": "0.1.0",
+  "kind": "source",
+  "protocol": 1,
+  "description": "兼容 api_site / MacCMS JSON API 的影视源适配器",
+  "entry": {
+    "linux-amd64": "bin/linux-amd64/tv-plugin-lunatv",
+    "linux-arm64": "bin/linux-arm64/tv-plugin-lunatv"
+  },
+  "settings": [],
+  "source": {
+    "instances": "multiple",
+    "fields": [
+      {
+        "key": "api",
+        "label": "API 地址",
+        "type": "string",
+        "required": true
+      },
+      {
+        "key": "detail",
+        "label": "详情站点地址",
+        "type": "string",
+        "required": false
+      }
+    ]
+  }
+}

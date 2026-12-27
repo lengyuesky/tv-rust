@@ -1,0 +1,20 @@
+{
+  "id": "fntv",
+  "name": "飞牛播放器服务",
+  "version": "0.1.0",
+  "kind": "service",
+  "protocol": 1,
+  "description": "飞牛播放器协议适配服务",
+  "entry": {
+    "linux-amd64": "bin/linux-amd64/tv-plugin-fntv",
+    "linux-arm64": "bin/linux-arm64/tv-plugin-fntv"
+  },
+  "service": {
+    "mounts": [
+      { "path": "/v" },
+      { "path": "/trimcon" },
+      { "path": "/tv-poster" },
+      { "path": "/fntv-source-poster" }
+    ]
+  }
+}

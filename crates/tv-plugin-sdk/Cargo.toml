@@ -1,0 +1,16 @@
+[package]
+name = "tv-plugin-sdk"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Runtime helpers for TV Rust plugins"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["macros"] }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+tokio = { version = "1", features = ["full"] }
+tv-plugin-proto = { path = "../tv-plugin-proto" }

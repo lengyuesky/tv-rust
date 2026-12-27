@@ -6,6 +6,7 @@ services:
     environment:
       TV_PUBLIC_URL: "${TV_PUBLIC_URL:-}"
       TV_ALLOW_PRIVATE_UPSTREAM: "${TV_ALLOW_PRIVATE_UPSTREAM:-0}"
+      TV_PLUGIN_INDEX: "${TV_PLUGIN_INDEX:-}"
     volumes:
       - tv-data:/data
     restart: unless-stopped

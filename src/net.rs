@@ -182,13 +182,16 @@ pub async fn bytes(response: reqwest::Response, limit: usize, truncate: bool) ->
     }
     Ok(out)
 }
+pub(crate) const JSON_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const JSON_LIMIT: usize = 4 * 1024 * 1024;
+
 pub async fn json(app: &App, url: &str) -> Result<serde_json::Value> {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(JSON_TIMEOUT, async {
         let r = request(app, Method::GET, url, &HeaderMap::new()).await?;
         if !r.status().is_success() {
             return Err(Error::bad(format!("上游返回 HTTP {}", r.status().as_u16())));
         }
-        let data = bytes(r, 4 * 1024 * 1024, false).await?;
+        let data = bytes(r, JSON_LIMIT, false).await?;
         serde_json::from_slice(&data).map_err(|_| Error::bad("源返回的内容不是有效 JSON"))
     })
     .await

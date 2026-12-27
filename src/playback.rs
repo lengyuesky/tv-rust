@@ -72,7 +72,9 @@ async fn valid(app: &App, p: &Play) -> Result<()> {
     if valid != 1 {
         return Err(Error::unauthorized());
     }
-    catalog::available(app, &p.user_id, &p.episode_id).await?;
+    crate::fntv_playback::require_proxy_service(app, p).await?;
+    // 检查已签发的会话只需复核授权，避免转发每个分片时重新取链。
+    catalog::authorized_episode(app, &p.user_id, &p.episode_id).await?;
     Ok(())
 }
 pub async fn asset(app: &App, p: &Play, url: &str) -> Result<String> {
@@ -189,6 +191,19 @@ pub(crate) async fn start_native(
     let mut tx = app.db.begin_with("BEGIN IMMEDIATE").await?;
     if !access::source_allowed_on(&mut tx, &who.user.id, &f.source_id).await? {
         return Err(Error::denied(access::UNAUTHORIZED_SOURCE));
+    }
+    source.check_current(app, &mut tx).await?;
+    let current: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM episodes WHERE id=? AND active=1 AND url=? \
+         AND (url_expires_at IS NULL OR url_expires_at>?))",
+    )
+    .bind(&e.id)
+    .bind(&e.url)
+    .bind(now())
+    .fetch_one(&mut *tx)
+    .await?;
+    if !current {
+        return Err(Error::bad("媒体探测期间播放地址已更新，请重新播放"));
     }
     sqlx::query("INSERT INTO plays(id,access_hash,user_id,auth_hash,film_id,episode_id,client,started_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?)")
         .bind(&id).bind(hash(&access)).bind(&who.user.id).bind(&who.auth_hash).bind(&f.id).bind(&e.id).bind(&who.client).bind(now()).bind(now()+6*3600).execute(&mut *tx).await?;
@@ -363,6 +378,28 @@ pub async fn end(app: &App, p: &Play) -> Result<()> {
     end_with_snapshot(app, p, None).await
 }
 pub async fn end_with_snapshot(app: &App, p: &Play, snapshot: Option<(f64, f64)>) -> Result<()> {
+    finish(app, p, snapshot, "ended", "收到客户端结束播放通知").await
+}
+
+pub(crate) async fn supersede(app: &App, p: &Play) -> Result<()> {
+    // 只有客户端明确退出时的 ended 事件才能用作原画回切的依据。
+    finish(
+        app,
+        p,
+        None,
+        "superseded",
+        "同一作品已开始新的播放，旧会话已结束",
+    )
+    .await
+}
+
+async fn finish(
+    app: &App,
+    p: &Play,
+    snapshot: Option<(f64, f64)>,
+    kind: &str,
+    message: &str,
+) -> Result<()> {
     if let Some((position, duration)) = snapshot {
         validate_position(position, duration)?;
     }
@@ -400,11 +437,17 @@ pub async fn end_with_snapshot(app: &App, p: &Play, snapshot: Option<(f64, f64)>
         .execute(&mut *tx)
         .await?;
     if r.rows_affected() > 0 {
-        sqlx::query("INSERT INTO play_events(play_id,at,mode,event,message) VALUES(?,?,?,'ended','收到客户端结束播放通知')")
-            .bind(&current.id).bind(now()).bind(&current.mode).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO play_events(play_id,at,mode,event,message) VALUES(?,?,?,?,?)")
+            .bind(&current.id)
+            .bind(now())
+            .bind(&current.mode)
+            .bind(kind)
+            .bind(message)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
-    tracing::info!(play=%current.id,mode=%current.mode,event="ended","收到客户端结束播放通知");
+    tracing::info!(play=%current.id,mode=%current.mode,event=kind,"{message}");
     Ok(())
 }
 pub async fn remove_history(app: &App, user: &str, film_ids: &[String]) -> Result<()> {
@@ -632,12 +675,14 @@ pub async fn proxy(
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response> {
+    // 在第一次查库前接收片尾重播确认，避免遗漏与旧分片请求同时到达的唯一一次上报。
+    let reports = app.native_replays.subscribe();
     let p: Play = sqlx::query_as("SELECT * FROM plays WHERE access_hash=?")
         .bind(hash(access))
         .fetch_optional(&app.db)
         .await?
         .ok_or_else(Error::unauthorized)?;
-    proxy_play(app, &p, Some(access), asset_id, method, headers).await
+    proxy_request(app, &p, Some(access), asset_id, method, headers, reports).await
 }
 pub async fn proxy_play(
     app: &App,
@@ -647,6 +692,46 @@ pub async fn proxy_play(
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response> {
+    proxy_request(
+        app,
+        p,
+        access,
+        asset_id,
+        method,
+        headers,
+        app.native_replays.subscribe(),
+    )
+    .await
+}
+
+async fn proxy_request(
+    app: &App,
+    p: &Play,
+    access: Option<&str>,
+    asset_id: &str,
+    method: Method,
+    headers: HeaderMap,
+    reports: tokio::sync::broadcast::Receiver<(String, String)>,
+) -> Result<Response> {
+    let asset_owner = &p.id;
+    let cached;
+    let (p, access) = if p.ended
+        && p.state == "ended"
+        && p.mode == "proxy"
+        && p.expires_at > now()
+        && !p.native_link_hash.is_empty()
+        && let Some(access) = access
+    {
+        if crate::auth::token(&headers).is_some_and(|token| hash(token) != p.auth_hash) {
+            return Err(Error::unauthorized());
+        }
+        cached =
+            crate::fntv_playback::cached_proxy_target(app, p, access, asset_id, &method, reports)
+                .await?;
+        (&cached.0, Some(cached.1.as_str()))
+    } else {
+        (p, access)
+    };
     valid(app, p).await?;
     proxy_allowed(app, p).await?;
     if p.mode != "proxy" {
@@ -654,7 +739,7 @@ pub async fn proxy_play(
     }
     let (url, crypto): (String, String) =
         sqlx::query_as("SELECT url,crypto FROM media_assets WHERE play_id=? AND id=?")
-            .bind(&p.id)
+            .bind(asset_owner)
             .bind(asset_id)
             .fetch_optional(&app.db)
             .await?

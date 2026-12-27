@@ -51,13 +51,15 @@ jobs:
       - name: 检查发布版本
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "tv-rust").version')
           test "$GITHUB_REF_NAME" = "v$version"
           web_version=$(node -p "require('./web/package.json').version")
           test "$web_version" = "$version"
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets --jobs "$(nproc)" -- -D warnings
-      - run: cargo test --locked --jobs "$(nproc)"
+      - run: node scripts/package-plugins.mjs --check
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --locked --all-targets --jobs "$(nproc)" -- -D warnings
+      - run: cargo build --workspace --bins --locked --jobs "$(nproc)"
+      - run: cargo test --workspace --locked --jobs "$(nproc)"
       - run: npm ci && npm test && npm run build
         working-directory: web
       - uses: actions/upload-artifact@v4
@@ -133,11 +135,31 @@ jobs:
             ${{ env.PUBLISH == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.image.outputs.name) || '' }}
           cache-from: type=gha,scope=tv-rust-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=tv-rust-${{ matrix.arch }},ignore-error=true,timeout=3m
-      - name: 验证镜像架构、空启动与网页
+      - name: 验证镜像架构、插件握手、飞牛接口与网页
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
           TEST_IMAGE: tv-rust-ci:${{ matrix.arch }}
         run: bash scripts/smoke-image.sh
+      - name: 从已验证的镜像提取本架构插件
+        if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+        env:
+          TARGET: linux-${{ matrix.arch }}
+          TEST_IMAGE: tv-rust-ci:${{ matrix.arch }}
+        run: |
+          instance=$(docker create "$TEST_IMAGE")
+          trap 'docker rm --volumes "$instance" >/dev/null' EXIT
+          mkdir -p "$RUNNER_TEMP/bin"
+          for manifest in plugins/*/*/plugin.json; do
+            entry=$(jq -er --arg target "$TARGET" '.entry[$target]' "$manifest")
+            docker cp "$instance:/app/${manifest%/*}/$entry" "$RUNNER_TEMP/bin/"
+          done
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+        with:
+          name: linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/bin/tv-plugin-*
+          retention-days: 7
+          if-no-files-found: error
       - name: 保存镜像摘要
         if: env.PUBLISH == 'true'
         env:
@@ -211,7 +233,54 @@ jobs:
           {
             echo '### 已发布双架构镜像'
             echo
-            printf -- '- `%s`\n' "${tags[@]}"
+            printf -- '- %s\n' "${tags[@]}"
             echo
             echo 'AMD64 与 ARM64 各用免费标准 runner 的 4 核、16 GB 内存并行原生构建；网页构建一次，单架构镜像构建一次，通过启动检查后发布标签。'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  plugins:
+    name: 打包双架构插件并发布安装索引
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-*
+          path: ${{ runner.temp }}/binaries
+      - name: 生成安装包、索引和校验文件
+        run: |
+          node scripts/package-plugins.mjs "$RUNNER_TEMP/binaries" "$RUNNER_TEMP/release" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          cd "$RUNNER_TEMP/release"
+          sha256sum --check SHA256SUMS
+          for archive in tv-plugin-*.tar.gz; do tar -tvzf "$archive"; done
+      - name: 将本次稳定版本的双架构安装包附加到 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=("$RUNNER_TEMP/release/"*.tar.gz "$RUNNER_TEMP/release/SHA256SUMS" "$RUNNER_TEMP/release/index.json")
+          if ! gh release view "$GITHUB_REF_NAME" --json assets > "$RUNNER_TEMP/assets.json"; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${files[@]}"
+            exit 0
+          fi
+          # 手工创建的 Release 和重试任务只补缺失文件，已发布的同名附件必须逐字节一致。
+          missing=()
+          for file in "${files[@]}"; do
+            name=${file##*/}
+            if jq -e --arg name "$name" 'any(.assets[]; .name == $name)' "$RUNNER_TEMP/assets.json" > /dev/null; then
+              gh release download "$GITHUB_REF_NAME" --pattern "$name" --output - | cmp "$file" -
+            else
+              missing+=("$file")
+            fi
+          done
+          for file in "${missing[@]}"; do gh release upload "$GITHUB_REF_NAME" "$file"; done

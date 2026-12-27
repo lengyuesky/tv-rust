@@ -3,17 +3,23 @@
 pub mod access;
 pub mod api;
 pub mod auth;
+pub mod backup;
 pub mod catalog;
 pub mod core;
 pub mod fntv;
 mod fntv_identity;
 mod fntv_playback;
+mod gateway;
 mod hls_crypto;
 mod hls_direct;
 pub mod net;
 pub mod playback;
+pub mod plugin;
+mod plugin_config;
+mod plugin_store;
 pub mod preferences;
 pub mod probe;
+mod sources;
 
 use axum::{
     Router,
@@ -21,24 +27,32 @@ use axum::{
     routing::any,
 };
 use core::{App, Error};
+use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
 pub fn router(app: App, web_dir: &str) -> Router {
+    let web =
+        ServeDir::new(web_dir).not_found_service(ServeFile::new(format!("{web_dir}/index.html")));
     Router::new()
         .route("/api/{*path}", any(api::handle))
-        .route("/trimcon", any(fntv::handle))
-        .route("/v/{*path}", any(fntv::handle))
         .route(
             "/v/native-menu/{access}/{choice}",
             any(fntv_playback::media),
         )
-        .route("/tv-poster/{*path}", any(fntv::handle))
-        .route("/fntv-source-poster/{*path}", any(fntv::handle))
         .route("/media/{access}/{asset}", any(media))
-        .fallback_service(
-            ServeDir::new(web_dir)
-                .not_found_service(ServeFile::new(format!("{web_dir}/index.html"))),
-        )
+        .fallback(move |State(app): State<App>, request: Request| {
+            let web = web.clone();
+            async move {
+                if let Some(id) = app.plugins.service_mount(request.uri().path()).await {
+                    return gateway::forward(&app, &id, request).await;
+                }
+                Ok(web
+                    .oneshot(request)
+                    .await
+                    .unwrap()
+                    .map(axum::body::Body::new))
+            }
+        })
         .layer(axum::middleware::from_fn(
             |req: Request, next: axum::middleware::Next| async move {
                 let path = if req.uri().path().starts_with("/v/native-menu/") {

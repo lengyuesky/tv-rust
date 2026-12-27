@@ -1,15 +1,25 @@
-use crate::{access, core::*, net, probe};
+use crate::{access, core::*, net, probe, sources as connectors};
 use axum::http::{HeaderMap, Method};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
+pub(crate) use tv_plugin_proto::episode::episode_number;
+use tv_plugin_proto::{episode::clean, source::Work};
 
 #[derive(Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Source {
     pub id: String,
     pub subscription_id: String,
     pub source_key: String,
+    pub plugin_id: String,
+    #[serde(skip)]
+    pub(crate) plugin_fields: String,
+    #[sqlx(skip)]
+    pub plugin_ready: bool,
+    #[serde(skip)]
+    #[sqlx(skip)]
+    pub(crate) plugin_generation: u64,
     pub name: String,
     pub api: String,
     pub detail: String,
@@ -20,7 +30,7 @@ pub struct Source {
 }
 impl Source {
     pub fn active(&self) -> bool {
-        self.enabled && self.present && self.upstream_enabled
+        self.enabled && self.present && self.upstream_enabled && self.plugin_ready
     }
 }
 #[derive(Clone, Default, Serialize)]
@@ -65,6 +75,9 @@ pub struct Episode {
     pub film_id: String,
     pub line_name: String,
     pub line_order: i64,
+    pub line_key: String,
+    pub external_id: String,
+    pub url_expires_at: Option<i64>,
     pub title: String,
     pub number: i64,
     pub url: String,
@@ -108,100 +121,6 @@ pub fn group_key(f: &Film) -> String {
         version_markers(f)
     ])
     .to_string()
-}
-
-fn strip_episode_suffixes(label: &str) -> String {
-    static TRAILING_BRACKET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\s*[\(\[（【]([^\)\]）】]+)[\)\]）】]\s*$").unwrap()
-    });
-    static SAFE_TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)^(?:完结|大结局|全集|更新|无水印|hd|bd|uhd|4k|2160p|1080p|720p|480p|蓝光|超清|高清|标清|极清|原画|臻彩|中英双字|中英字幕|中文字幕|双语字幕|中字|双字|中英|英字|字幕|国语|粤语|英语|日语|韩语|原声|双语|配音|[\s\-_/·]+)+$").unwrap()
-    });
-    let mut s = label.trim().to_owned();
-    loop {
-        if let Some(cap) = TRAILING_BRACKET.captures(&s) {
-            let inner = cap.get(1).unwrap().as_str().trim();
-            if SAFE_TAG.is_match(inner) {
-                s.truncate(cap.get(0).unwrap().start());
-                s = s.trim_end().to_owned();
-                continue;
-            }
-        }
-        if let Some(next) = strip_trailing_safe_token(&s) {
-            s = next;
-            continue;
-        }
-        break;
-    }
-    s
-}
-
-fn strip_trailing_safe_token(input: &str) -> Option<String> {
-    const TOKENS: &[&str] = &[
-        "中英双字",
-        "中英字幕",
-        "中文字幕",
-        "双语字幕",
-        "大结局",
-        "无水印",
-        "2160p",
-        "1080p",
-        "720p",
-        "480p",
-        "uhd",
-        "完结",
-        "全集",
-        "更新",
-        "蓝光",
-        "超清",
-        "高清",
-        "标清",
-        "极清",
-        "原画",
-        "臻彩",
-        "中字",
-        "双字",
-        "中英",
-        "英字",
-        "字幕",
-        "国语",
-        "粤语",
-        "英语",
-        "日语",
-        "韩语",
-        "原声",
-        "双语",
-        "配音",
-        "4k",
-        "hd",
-        "bd",
-    ];
-    let trimmed = input.trim_end();
-    for token in TOKENS {
-        let Some(split) = trimmed.len().checked_sub(token.len()) else {
-            continue;
-        };
-        if !trimmed.is_char_boundary(split) || !trimmed[split..].eq_ignore_ascii_case(token) {
-            continue;
-        }
-        let prefix = &trimmed[..split];
-        let Some(last) = prefix.chars().last() else {
-            continue;
-        };
-        // 纯 ASCII 后缀（如 hd/1080p）或中文后缀必须紧跟分隔符或“集/话/期”，
-        // 避免把 "1080p" 单独拆空或误剥离其他词尾。
-        let boundary =
-            last.is_whitespace() || matches!(last, '-' | '_' | '/' | '·' | '集' | '话' | '期');
-        if boundary {
-            let cleaned = prefix.trim_end_matches(|c: char| {
-                c.is_whitespace() || matches!(c, '-' | '_' | '/' | '·')
-            });
-            if !cleaned.is_empty() {
-                return Some(cleaned.to_owned());
-            }
-        }
-    }
-    None
 }
 
 fn is_non_feature_movie(title: &str) -> bool {
@@ -293,45 +212,6 @@ fn is_movie_feature_label(title: &str) -> bool {
         };
         rest = next.to_owned();
     }
-}
-
-pub(crate) fn episode_number(label: &str) -> Option<u32> {
-    static LABEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)^(?:第?\s*([0-9零〇一二两三四五六七八九十百千]+)\s*[集话期]|(?:s0?1\s*e|ep?|episode)\s*([0-9]+)|([0-9]+))$").unwrap()
-    });
-    let normalized = strip_episode_suffixes(label);
-    let captures = LABEL.captures(normalized.trim())?;
-    let number = captures.iter().skip(1).flatten().next()?.as_str();
-    if let Ok(n) = number.parse::<u32>() {
-        return (n > 0 && n <= 9999).then_some(n);
-    }
-    let mut total = 0;
-    let mut digit = 0;
-    let mut last_unit = 10000;
-    for c in number.chars() {
-        if let Some(n) = "零一二三四五六七八九".chars().position(|v| v == c) {
-            digit = digit * 10 + n as u32;
-        } else if c == '〇' {
-            digit *= 10;
-        } else if c == '两' {
-            digit = 2;
-        } else {
-            let unit = match c {
-                '十' => 10,
-                '百' => 100,
-                '千' => 1000,
-                _ => return None,
-            };
-            if unit >= last_unit || digit > 9 {
-                return None;
-            }
-            total += digit.max(1) * unit;
-            digit = 0;
-            last_unit = unit;
-        }
-    }
-    let n = total + digit;
-    (n > 0 && n <= 9999).then_some(n)
 }
 
 pub async fn switch_hint(app: &App, user: &str, target_id: &str, from_id: &str) -> Result<Value> {
@@ -635,7 +515,10 @@ pub fn decode(input: &str) -> Result<Value> {
         if key.is_empty() || key.len() > 512 || text(source, "name").is_empty() {
             return Err(Error::bad("源 ID 或名称无效"));
         }
-        net::valid_url(&text(source, "api"))?;
+        let plugin = connectors::plugin_id(source)?;
+        if plugin == "lunatv" || source.get("api").is_some() {
+            net::valid_url(&text(source, "api"))?;
+        }
         let detail = text(source, "detail");
         if !detail.is_empty() {
             net::valid_url(&detail)?;
@@ -666,18 +549,79 @@ async fn apply_config(
         .filter(|n| *n > 0)
         .unwrap_or(7200)
         .clamp(300, 7 * 86400);
-    let mut tx = app.db.begin().await?;
+    let mut snapshot = config.clone();
+    let mut instances = Vec::with_capacity(parsed.api_site.len());
+    let mut single = HashSet::new();
+    for (key, v) in parsed.api_site {
+        let source_id = guid(&["source", id, &key]);
+        let plugin = connectors::plugin_id(&v)?.to_owned();
+        let (fields, unique) =
+            connectors::prepare_fields(app, &source_id, &plugin, &mut snapshot["api_site"][&key])
+                .await?;
+        if unique {
+            single.insert(plugin.clone());
+        }
+        instances.push((source_id, key, plugin, fields, v));
+    }
+    let mut tx = app.db.begin_with("BEGIN IMMEDIATE").await?;
+    let previous: BTreeMap<_, _> =
+        sqlx::query_as::<_, Source>("SELECT * FROM sources WHERE subscription_id=?")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .map(|s| (s.id.clone(), s))
+            .collect();
+    let mut changed_config = Vec::new();
     sqlx::query("INSERT INTO subscriptions(id,name,url,config,interval_seconds,updated_at,checked_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,url=excluded.url,config=excluded.config,interval_seconds=excluded.interval_seconds,updated_at=excluded.updated_at,checked_at=excluded.checked_at,error=''")
-        .bind(id).bind(name).bind(url).bind(config.to_string()).bind(ttl).bind(now()).bind(now()).execute(&mut *tx).await?;
+        .bind(id).bind(name).bind(url).bind(snapshot.to_string()).bind(ttl).bind(now()).bind(now()).execute(&mut *tx).await?;
     sqlx::query("UPDATE sources SET present=0 WHERE subscription_id=?")
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    for (key, v) in parsed.api_site {
-        sqlx::query("INSERT INTO sources(id,subscription_id,source_key,name,api,detail,upstream_enabled,note) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(subscription_id,source_key) DO UPDATE SET name=excluded.name,api=excluded.api,detail=excluded.detail,present=1,upstream_enabled=excluded.upstream_enabled,note=excluded.note")
-            .bind(guid(&["source",id,&key])).bind(id).bind(key).bind(text(&v,"name")).bind(text(&v,"api"))
-            .bind(text(&v,"detail")).bind(!v["disabled"].as_bool().unwrap_or(false)).bind(text(&v,"_comment")).execute(&mut *tx).await?;
+    for (source_id, key, plugin, fields, v) in instances {
+        if previous.get(&source_id).is_some_and(|s| {
+            s.api != text(&v, "api") || s.detail != text(&v, "detail") || s.plugin_fields != fields
+        }) {
+            changed_config.push(source_id.clone());
+        }
+        let changed = sqlx::query("INSERT INTO sources(id,subscription_id,source_key,name,api,detail,upstream_enabled,note,plugin_id,plugin_fields) \
+            VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(subscription_id,source_key) DO UPDATE SET \
+            name=excluded.name,api=excluded.api,detail=excluded.detail,present=1,upstream_enabled=excluded.upstream_enabled,\
+            note=excluded.note,plugin_fields=excluded.plugin_fields WHERE sources.plugin_id=excluded.plugin_id")
+            .bind(source_id).bind(id).bind(key).bind(text(&v,"name")).bind(text(&v,"api"))
+            .bind(text(&v,"detail")).bind(!v["disabled"].as_bool().unwrap_or(false)).bind(text(&v,"_comment"))
+            .bind(plugin).bind(fields).execute(&mut *tx).await?;
+        if changed.rows_affected() == 0 {
+            return Err(Error::bad(
+                "更换影视源插件时请使用新的源 ID，以保留旧影片和观看进度",
+            ));
+        }
     }
+    for plugin in single {
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM sources WHERE plugin_id=? AND present=1")
+                .bind(&plugin)
+                .fetch_one(&mut *tx)
+                .await?;
+        if count > 1 {
+            return Err(Error::bad(format!("影视源插件 {plugin} 只支持一个实例")));
+        }
+    }
+    for source_id in &changed_config {
+        sqlx::query("UPDATE films SET detailed_at=0 WHERE source_id=?")
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE episodes SET url='',url_expires_at=NULL,probe='{}',probed_at=0 WHERE url_expires_at IS NOT NULL AND film_id IN (SELECT id FROM films WHERE source_id=?)")
+            .bind(source_id).execute(&mut *tx).await?;
+    }
+    let mut inactive: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM sources WHERE subscription_id=? AND (present=0 OR upstream_enabled=0)",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
     if let Some(usage) = usage {
         access::write_usage(&mut tx, id, usage).await?;
     }
@@ -685,7 +629,9 @@ async fn apply_config(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    if usage.is_some() {
+    inactive.extend(changed_config);
+    app.instances.forget(&inactive).await;
+    if usage.is_some() || !inactive.is_empty() {
         app.access_changes
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
@@ -772,13 +718,23 @@ pub async fn remove_subscription(app: &App, id: &str) -> Result<()> {
     sqlx::query("DELETE FROM cache WHERE key LIKE 'search:%'")
         .execute(&mut *tx)
         .await?;
+    let inactive: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM sources WHERE subscription_id=?")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
     tx.commit().await?;
+    app.instances.forget(&inactive).await;
+    app.access_changes
+        .send_modify(|revision| *revision = revision.wrapping_add(1));
     Ok(())
 }
 pub async fn sources(app: &App) -> Result<Vec<Source>> {
-    Ok(sqlx::query_as("SELECT * FROM sources ORDER BY name,id")
+    let mut sources = sqlx::query_as("SELECT * FROM sources ORDER BY name,id")
         .fetch_all(&app.db)
-        .await?)
+        .await?;
+    connectors::mark_ready(app, &mut sources).await;
+    Ok(sources)
 }
 /// 批量汇总指定视频源近七天的活跃线路；不触发探测，也不改变视频源启停。
 async fn source_health(app: &App, source_ids: &[String]) -> Result<BTreeMap<String, SourceHealth>> {
@@ -848,11 +804,19 @@ pub(crate) async fn source_health_ranks(
 }
 
 pub async fn source(app: &App, id: &str) -> Result<Source> {
-    sqlx::query_as("SELECT * FROM sources WHERE id=?")
+    let mut source: Source = sqlx::query_as("SELECT * FROM sources WHERE id=?")
         .bind(id)
         .fetch_optional(&app.db)
         .await?
-        .ok_or_else(Error::missing)
+        .ok_or_else(Error::missing)?;
+    source.plugin_generation = app
+        .plugins
+        .endpoint(&source.plugin_id)
+        .await
+        .filter(|e| e.kind == tv_plugin_proto::PluginKind::Source)
+        .map_or(0, |e| e.generation);
+    source.plugin_ready = source.plugin_generation != 0;
+    Ok(source)
 }
 pub async fn film(app: &App, id: &str) -> Result<Film> {
     sqlx::query_as("SELECT * FROM films WHERE id=?")
@@ -876,7 +840,11 @@ pub async fn episodes(app: &App, id: &str) -> Result<Vec<Episode>> {
     .fetch_all(&app.db)
     .await?)
 }
-pub async fn available(app: &App, user: &str, episode_id: &str) -> Result<(Episode, Film, Source)> {
+pub(crate) async fn authorized_episode(
+    app: &App,
+    user: &str,
+    episode_id: &str,
+) -> Result<(Episode, Film, Source)> {
     let e = episode(app, episode_id).await?;
     let f = film(app, &e.film_id).await?;
     let s = source(app, &f.source_id).await?;
@@ -886,47 +854,11 @@ pub async fn available(app: &App, user: &str, episode_id: &str) -> Result<(Episo
     }
     Ok((e, f, s))
 }
-pub fn api_url(base: &str, params: &[(&str, &str)]) -> Result<String> {
-    let mut u = net::valid_url(base)?;
-    // 配置可在 ?url= 中封装上游，参数必须附加到内嵌地址。
-    let pairs = u
-        .query_pairs()
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect::<Vec<_>>();
-    if let Some((_, inner)) = pairs
-        .iter()
-        .find(|(k, v)| k == "url" && (v.starts_with("http://") || v.starts_with("https://")))
-    {
-        let nested = api_url(inner, params)?;
-        u.set_query(None);
-        for (k, v) in pairs {
-            u.query_pairs_mut()
-                .append_pair(&k, if k == "url" { &nested } else { &v });
-        }
-    } else {
-        let names = params.iter().map(|p| p.0).collect::<Vec<_>>();
-        u.set_query(None);
-        for (k, v) in pairs {
-            if !names.contains(&k.as_str()) {
-                u.query_pairs_mut().append_pair(&k, &v);
-            }
-        }
-        u.query_pairs_mut().extend_pairs(params.iter().copied());
-    }
-    Ok(u.into())
-}
-fn clean(s: String) -> String {
-    static TAG: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new("<[^>]*>").unwrap());
-    TAG.replace_all(&s, " ")
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .trim()
-        .chars()
-        .take(10000)
-        .collect()
+
+pub async fn available(app: &App, user: &str, episode_id: &str) -> Result<(Episode, Film, Source)> {
+    let (mut e, f, s) = authorized_episode(app, user, episode_id).await?;
+    connectors::resolve(app, user, &s, &f, &mut e).await?;
+    Ok((e, f, s))
 }
 fn search_text(input: &str) -> String {
     clean(input.to_owned())
@@ -971,153 +903,100 @@ pub fn compare_search_items(a: &Value, b: &Value) -> std::cmp::Ordering {
         .then(text(a, "source_name").cmp(&text(b, "source_name")))
         .then(text(a, "id").cmp(&text(b, "id")))
 }
-fn poster_address(source: &Source, input: &str) -> String {
-    let input = input.trim();
-    if input.is_empty() || input.len() > 8192 {
-        return String::new();
+/// 插件提供外部标识，宿主管理稳定的目录身份、事务和媒体探测缓存。
+pub async fn ingest_work(app: &App, source: &Source, work: &Work, detailed: bool) -> Result<Film> {
+    if work.external_id.is_empty()
+        || work.external_id.len() > 256
+        || work.title.trim().is_empty()
+        || !matches!(work.kind.as_str(), "Movie" | "TV")
+        || work.lines.len() > 30
+    {
+        return Err(Error::bad("插件返回的影片信息无效"));
     }
-    if net::valid_url(input).is_ok() {
-        return input.to_owned();
+    if !work.poster.is_empty() {
+        net::valid_url(&work.poster)?;
     }
-    // 相对图片地址属于视频源，不属于本应用；优先使用配置中的网站地址。
-    let base = if source.detail.is_empty() {
-        &source.api
-    } else {
-        &source.detail
-    };
-    net::valid_url(base)
-        .map(|mut base| {
-            if source.detail.is_empty() {
-                for _ in 0..6 {
-                    let inner = base
-                        .query_pairs()
-                        .find(|(key, _)| key == "url")
-                        .and_then(|(_, value)| net::valid_url(&value).ok());
-                    match inner {
-                        Some(url) => base = url,
-                        None => break,
-                    }
-                }
-            }
-            base
-        })
-        .and_then(|base| base.join(input).map_err(|_| Error::bad("封面地址无效")))
-        .and_then(|url| net::valid_url(url.as_str()))
-        .map(|url| url.to_string())
-        .unwrap_or_default()
-}
-pub fn playlist(v: &Value) -> Vec<(String, i64, String, i64, String)> {
-    let names = text(v, "vod_play_from");
-    let names = names.split("$$$").collect::<Vec<_>>();
-    let urls = text(v, "vod_play_url");
-    let mut out = Vec::new();
-    for (li, line) in urls.split("$$$").take(30).enumerate() {
-        let mut number = 0;
-        for part in line.split('#').filter(|p| !p.trim().is_empty()).take(3000) {
-            if let Some((label, url)) = part.split_once('$') {
-                if net::valid_url(url.trim()).is_err() {
-                    continue;
-                }
-                number += 1;
-                out.push((
-                    names
-                        .get(li)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| format!("线路 {}", li + 1)),
-                    li as i64,
-                    if label.trim().is_empty() {
-                        format!("第 {number} 集")
-                    } else {
-                        label.trim().chars().take(200).collect()
-                    },
-                    number,
-                    url.trim().to_owned(),
-                ));
-            }
-        }
-    }
-    out
-}
-pub async fn ingest(app: &App, source: &Source, v: &Value, detailed: bool) -> Result<Option<Film>> {
-    let vod_id = text(v, "vod_id");
-    let title = clean(text(v, "vod_name"));
-    if vod_id.is_empty() || title.is_empty() || vod_id.len() > 256 {
-        return Ok(None);
-    }
-    let id = guid(&["film", &source.id, &vod_id]);
-    let list = playlist(v);
-    let category = text(v, "type_name");
-    let max_episodes = list.iter().map(|r| r.3).max().unwrap_or(0);
-    let tv_category = [
-        "电视剧",
-        "连续剧",
-        "国产剧",
-        "日韩剧",
-        "欧美剧",
-        "港台剧",
-        "综艺",
-        "动漫",
-        "短剧",
-    ]
-    .iter()
-    .any(|s| category.contains(s));
-    let movie_category = !tv_category && (category.contains("电影") || category.ends_with('片'));
-    let has_numbered_episode = list.iter().any(|r| episode_number(&r.2).is_some());
-    let is_tv = tv_category || (max_episodes > 1 && (!movie_category || has_numbered_episode));
-    let kind = if is_tv { "TV" } else { "Movie" };
-    let detail_at = if detailed || !list.is_empty() {
-        now()
-    } else {
-        0
-    };
-    let poster = poster_address(source, &text(v, "vod_pic"));
-    let mut tx = app.db.begin().await?;
-    sqlx::query("INSERT INTO films(id,source_id,vod_id,title,year,kind,category,poster,overview,remarks,actor,director,updated_at,detailed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,year=excluded.year,kind=CASE WHEN excluded.detailed_at>0 THEN excluded.kind ELSE films.kind END,category=excluded.category,poster=CASE WHEN excluded.poster<>'' THEN excluded.poster ELSE films.poster END,overview=CASE WHEN excluded.overview<>'' THEN excluded.overview ELSE films.overview END,remarks=excluded.remarks,actor=excluded.actor,director=excluded.director,updated_at=excluded.updated_at,detailed_at=MAX(films.detailed_at,excluded.detailed_at)")
-        .bind(&id).bind(&source.id).bind(&vod_id).bind(&title).bind(text(v,"vod_year")).bind(kind).bind(&category).bind(poster)
-        .bind(clean(text(v,"vod_content"))).bind(text(v,"vod_remarks")).bind(clean(text(v,"vod_actor"))).bind(clean(text(v,"vod_director"))).bind(now()).bind(detail_at).execute(&mut *tx).await?;
-    if !list.is_empty() || detailed {
+    let id = guid(&["film", &source.id, &work.external_id]);
+    let update_episodes = detailed || !work.lines.is_empty();
+    let detail_at = if update_episodes { now() } else { 0 };
+    let mut tx = app.db.begin_with("BEGIN IMMEDIATE").await?;
+    // 忽略订阅刷新前仍在途的结果，防止旧实例覆盖新配置对应的目录。
+    source.check_current(app, &mut tx).await?;
+    sqlx::query("INSERT INTO films(id,source_id,vod_id,title,year,kind,category,poster,overview,remarks,actor,director,updated_at,detailed_at) \
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,year=excluded.year,\
+        kind=CASE WHEN excluded.detailed_at>0 THEN excluded.kind ELSE films.kind END,category=excluded.category,\
+        poster=CASE WHEN excluded.poster<>'' THEN excluded.poster ELSE films.poster END,\
+        overview=CASE WHEN excluded.overview<>'' THEN excluded.overview ELSE films.overview END,\
+        remarks=excluded.remarks,actor=excluded.actor,director=excluded.director,updated_at=excluded.updated_at,\
+        detailed_at=MAX(films.detailed_at,excluded.detailed_at)")
+        .bind(&id).bind(&source.id).bind(&work.external_id).bind(&work.title).bind(&work.year)
+        .bind(&work.kind).bind(&work.category).bind(&work.poster).bind(&work.overview)
+        .bind(&work.remarks).bind(&work.actor).bind(&work.director).bind(now()).bind(detail_at)
+        .execute(&mut *tx).await?;
+    if update_episodes {
         sqlx::query("UPDATE episodes SET active=0 WHERE film_id=?")
             .bind(&id)
             .execute(&mut *tx)
             .await?;
-        for (line, order, label, number, url) in list {
-            let eid = guid(&["episode", &id, &line, &label, &number.to_string()]);
-            sqlx::query("INSERT INTO episodes(id,film_id,line_name,line_order,title,number,url) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET line_order=excluded.line_order,probed_at=CASE WHEN episodes.url=excluded.url THEN episodes.probed_at ELSE 0 END,probe=CASE WHEN episodes.url=excluded.url THEN episodes.probe ELSE '{}' END,url=excluded.url,active=1")
-                .bind(eid).bind(&id).bind(line).bind(order).bind(label).bind(number).bind(url).execute(&mut *tx).await?;
+    }
+    for (index, line) in work.lines.iter().enumerate() {
+        if line.name.trim().is_empty() || line.key.is_empty() || line.episodes.len() > 3000 {
+            return Err(Error::bad("插件返回的线路无效"));
+        }
+        let order = line
+            .key
+            .parse::<u32>()
+            .map(i64::from)
+            .unwrap_or(index as i64);
+        for ep in &line.episodes {
+            let url = ep.playback_url.as_deref().unwrap_or_default();
+            if !url.is_empty() {
+                net::valid_url(url)?;
+            }
+            if ep.title.trim().is_empty() || ep.external_id.is_empty() || ep.number < 1 {
+                return Err(Error::bad("插件返回的单集信息无效"));
+            }
+            let eid = guid(&[
+                "episode",
+                &id,
+                &line.name,
+                &ep.title,
+                &ep.number.to_string(),
+            ]);
+            // 目录只带外部标识时，保留同一单集仍有效的取链及其探测记录。
+            if url.is_empty() {
+                let cached = sqlx::query("UPDATE episodes SET line_order=?,active=1 WHERE id=? AND line_key=? AND external_id=? AND url_expires_at>? AND url<>''")
+                    .bind(order).bind(&eid).bind(&line.key).bind(&ep.external_id).bind(now()).execute(&mut *tx).await?;
+                if cached.rows_affected() != 0 {
+                    continue;
+                }
+            }
+            sqlx::query("INSERT INTO episodes(id,film_id,line_name,line_order,title,number,url,line_key,external_id) \
+                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET line_order=excluded.line_order,\
+                probed_at=CASE WHEN episodes.url=excluded.url THEN episodes.probed_at ELSE 0 END,\
+                probe=CASE WHEN episodes.url=excluded.url THEN episodes.probe ELSE '{}' END,\
+                url=excluded.url,active=1,url_expires_at=NULL,line_key=excluded.line_key,external_id=excluded.external_id")
+                .bind(eid).bind(&id).bind(&line.name).bind(order).bind(&ep.title).bind(ep.number).bind(url)
+                .bind(&line.key).bind(&ep.external_id).execute(&mut *tx).await?;
         }
     }
     tx.commit().await?;
-    Ok(Some(film(app, &id).await?))
+    film(app, &id).await
 }
+
 pub async fn detail(app: &App, user: &str, id: &str, force: bool) -> Result<Film> {
     let current = film(app, id).await?;
     access::require_source(app, user, &current.source_id).await?;
-    let s = source(app, &current.source_id).await?;
-    if !s.active() || (!force && current.detailed_at > now() - 1800) {
+    let source = source(app, &current.source_id).await?;
+    if !source.active() || (!force && current.detailed_at > now() - 1800) {
         return Ok(current);
     }
-    let u = api_url(&s.api, &[("ac", "detail"), ("ids", &current.vod_id)])?;
-    let v = match net::json(app, &u).await {
-        Ok(v) if v["list"].is_array() => v,
-        _ => {
-            net::json(
-                app,
-                &api_url(&s.api, &[("ac", "videolist"), ("ids", &current.vod_id)])?,
-            )
-            .await?
-        }
-    };
-    if let Some(row) = v["list"]
-        .as_array()
-        .and_then(|rows| rows.iter().find(|v| text(v, "vod_id") == current.vod_id))
-        && let Some(f) = ingest(app, &s, row, true).await?
-    {
-        access::require_source(app, user, &s.id).await?;
-        return Ok(f);
-    }
-    Err(Error::bad("视频源没有返回对应影片详情"))
+    let work = connectors::detail(app, &source, &current.vod_id).await?;
+    let film = ingest_work(app, &source, &work, true).await?;
+    access::require_source(app, user, &source.id).await?;
+    Ok(film)
 }
+
 pub async fn search(
     app: &App,
     user: &str,
@@ -1146,12 +1025,12 @@ async fn search_inner(
         .filter(|s| s.active() && source_filter.is_none_or(|id| s.id == id))
         .collect::<Vec<_>>();
     let key = format!(
-        "search:v3:{}",
+        "search:v4:{}",
         hash(format!(
             "{query}|{page}|{}",
             enabled
                 .iter()
-                .map(|s| s.id.as_str())
+                .map(Source::fingerprint)
                 .collect::<Vec<_>>()
                 .join(",")
         ))
@@ -1162,39 +1041,20 @@ async fn search_inner(
     let results = stream::iter(enabled.into_iter().map(|s| async move {
         let result = async {
             access::require_source(app, user, &s.id).await?;
-            let url = api_url(
-                &s.api,
-                &[
-                    ("ac", "videolist"),
-                    ("wd", query),
-                    ("pg", &page.to_string()),
-                ],
-            )?;
-            let v = net::json(app, &url).await?;
-            let rows = v["list"]
-                .as_array()
-                .ok_or_else(|| Error::bad("搜索响应缺少影片列表"))?;
+            let result = connectors::search(app, &s, query, page).await?;
             let mut films = Vec::new();
             let mut seen = HashSet::new();
             let mut filtered = 0;
-            for row in rows.iter().take(100) {
-                // 某些上游会夹带最新条目；先匹配片名，避免无关内容入库。
-                if search_rank(&text(row, "vod_name"), query).is_none() {
+            for work in result.items.iter().take(100) {
+                if search_rank(&work.title, query).is_none() {
                     filtered += 1;
                     continue;
                 }
-                if !seen.insert(text(row, "vod_id")) {
-                    continue;
-                }
-                if let Some(f) = ingest(app, &s, row, false).await? {
-                    films.push(f);
+                if seen.insert(&work.external_id) {
+                    films.push(ingest_work(app, &s, work, false).await?);
                 }
             }
-            Ok::<_, Error>((
-                films,
-                text(&v, "pagecount").parse::<i64>().unwrap_or(1),
-                filtered,
-            ))
+            Ok::<_, Error>((films, result.has_more && page < 500, filtered))
         }
         .await;
         (s, result)
@@ -1216,9 +1076,9 @@ async fn search_inner(
             continue;
         }
         match r {
-            Ok((films, pages, filtered)) => {
-                more |= pages > page && page < 500;
-                status.push(json!({"id":s.id,"name":s.name,"count":films.len(),"ok":true,"filtered_count":filtered,"has_more":pages>page && page<500}));
+            Ok((films, has_more, filtered)) => {
+                more |= has_more;
+                status.push(json!({"id":s.id,"name":s.name,"count":films.len(),"ok":true,"filtered_count":filtered,"has_more":has_more}));
                 items.extend(films.into_iter().map(|f| {
                     let key = group_key(&f);
                     let mut v = serde_json::to_value(f).unwrap();
@@ -1236,7 +1096,12 @@ async fn search_inner(
     }
     items.sort_by(compare_search_items);
     let result = json!({"items":items,"sources":status,"page":page,"has_more":more});
-    app.cache_put(&key, &result, 180).await?;
+    if result["sources"]
+        .as_array()
+        .is_some_and(|entries| entries.iter().all(|v| v["ok"] == true))
+    {
+        app.cache_put(&key, &result, 180).await?;
+    }
     filter_search(app, user, result).await
 }
 
@@ -1427,7 +1292,8 @@ pub async fn subscription_list(app: &App) -> Result<Value> {
         sqlx::query_as("SELECT subscription_id,user_id FROM subscription_users ORDER BY user_id")
             .fetch_all(&app.db)
             .await?;
-    let current: Vec<Source> = sqlx::query_as("SELECT s.* FROM sources s JOIN subscriptions sub ON sub.id=s.subscription_id WHERE sub.removed_at=0 AND s.present=1 ORDER BY s.name,s.id").fetch_all(&app.db).await?;
+    let mut current: Vec<Source> = sqlx::query_as("SELECT s.* FROM sources s JOIN subscriptions sub ON sub.id=s.subscription_id WHERE sub.removed_at=0 AND s.present=1 ORDER BY s.name,s.id").fetch_all(&app.db).await?;
+    connectors::mark_ready(app, &mut current).await;
     let source_ids = current
         .iter()
         .map(|source| source.id.clone())
@@ -1591,6 +1457,7 @@ pub async fn recommendation_posters(app: &App, user: &str, id: &str, kind: &str)
 pub async fn maintenance(app: App) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        app.plugin_store.clear_expired().await;
         let due: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM subscriptions WHERE removed_at=0 AND url<>'' AND checked_at+interval_seconds<?",
         )

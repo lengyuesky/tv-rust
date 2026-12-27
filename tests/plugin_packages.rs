@@ -1,0 +1,299 @@
+//! 使用真实 LunaTV 程序验证插件包切换，下载测试只访问本地夹具。
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+use axum::{
+    Json, Router,
+    body::{Bytes, to_bytes},
+    http::{Method, Request, header::CONTENT_TYPE},
+    response::IntoResponse,
+    routing::get,
+};
+use flate2::{Compression, write::GzEncoder};
+use serde_json::{Value, json};
+use tar::{Builder, EntryType, Header};
+use tower::ServiceExt;
+use tv_rust::{
+    auth,
+    core::{App, hash},
+    plugin, router,
+};
+
+const ID: &str = "test-source";
+const PREVIEW: &str = "/api/plugins/preview";
+
+fn manifest() -> Value {
+    let mut data: Value =
+        serde_json::from_str(include_str!("../plugins/sources/lunatv/plugin.json")).unwrap();
+    data["id"] = json!(ID);
+    let other = if cfg!(target_arch = "aarch64") {
+        "linux-amd64"
+    } else {
+        "linux-arm64"
+    };
+    data["entry"] = json!({(plugin::target()):"bin/source", (other):"bin/other"});
+    data
+}
+
+fn archive(manifest: &Value, program: &[u8], symlink: bool) -> anyhow::Result<Bytes> {
+    let mut tar = Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    let metadata = serde_json::to_vec(manifest)?;
+    for (path, data) in [
+        ("plugin.json", metadata.as_slice()),
+        ("bin/source", program),
+        ("bin/other", b"other-architecture"),
+    ] {
+        let mut header = Header::new_ustar();
+        header.set_size(data.len() as u64);
+        tar.append_data(&mut header, path, data)?;
+    }
+    if symlink {
+        let mut header = Header::new_ustar();
+        header.set_size(0);
+        header.set_entry_type(EntryType::Symlink);
+        tar.append_link(&mut header, "alias", "bin/source")?;
+    }
+    Ok(tar.into_inner()?.finish()?.into())
+}
+
+async fn initialized(dir: &Path) -> anyhow::Result<(App, String)> {
+    let app = App::new(dir.into(), true, String::new()).await?;
+    auth::setup(&app, &json!({"username":"admin", "password":"admin-test"})).await?;
+    let (admin, _) = auth::login(&app, "admin", "admin-test", false).await?;
+    Ok((app, admin))
+}
+
+async fn request(
+    app: &App,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: impl IntoResponse,
+    expected: u16,
+) -> Value {
+    let (parts, body) = body.into_response().into_parts();
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "localhost")
+        .header("x-tv-request", "1")
+        .header("authorization", format!("Bearer {token}"))
+        .header(CONTENT_TYPE, &parts.headers[CONTENT_TYPE])
+        .body(body)
+        .unwrap();
+    let response = router(app.clone(), "/nonexistent")
+        .oneshot(req)
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let data: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(status, expected, "{method} {path} {}", data["error"]);
+    data
+}
+
+async fn install(app: &App, token: &str, preview: &Value, expected: u16) -> Value {
+    let body = Json(json!({"token":preview["token"]}));
+    request(app, token, "POST", "/api/plugins/install", body, expected).await
+}
+
+async fn installed(app: &App, admin: &str) -> Option<Value> {
+    let list = request(app, admin, "GET", "/api/plugins", Json(json!({})), 200).await;
+    list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == ID)
+        .cloned()
+}
+
+#[tokio::test]
+async fn failed_upgrade_preserves_process_and_rollback_target() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (app, admin) = initialized(dir.path()).await?;
+    let (other_session, _) = auth::login(&app, "admin", "admin-test", false).await?;
+    let root = dir.path().join("plugins");
+    let current = root.join("sources").join(ID);
+    let backup = root.join(".backup").join(ID);
+    let on_disk = |path: &Path| -> anyhow::Result<Value> {
+        let file = fs::File::open(path.join("plugin.json"))?;
+        Ok(serde_json::from_reader(file)?)
+    };
+    let program =
+        fs::read(Path::new(env!("CARGO_BIN_EXE_tv-rust")).with_file_name("tv-plugin-lunatv"))?;
+    let original = manifest();
+    let package = archive(&original, &program, false)?;
+    let size = package.len();
+    let plan = request(&app, &admin, "POST", PREVIEW, package, 200).await;
+    assert_eq!(plan["size"], size);
+    assert_eq!(plan["id"], ID);
+    assert!(plan["installed_version"].is_null());
+    install(&app, &other_session, &plan, 400).await;
+    assert!(!current.exists());
+    install(&app, &admin, &plan, 200).await;
+    let replay = install(&app, &admin, &plan, 400).await;
+    assert!(replay["error"].as_str().unwrap().contains("失效"));
+    let first = installed(&app, &admin).await.unwrap();
+    assert_eq!(first["status"], "ready");
+    assert_eq!(first["rollback"], false);
+    for file in ["bin/source", "bin/other"] {
+        let mode = fs::metadata(current.join(file))?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{file}");
+    }
+    let mode = fs::metadata(current.join("plugin.json"))?
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o111, 0);
+
+    // 同一个测试程序的握手版本固定，用清单名称区分两次成功安装。
+    let mut updated = original.clone();
+    updated["name"] = json!("新版影视源");
+    let package = archive(&updated, &program, false)?;
+    let plan = request(&app, &admin, "POST", PREVIEW, package, 200).await;
+    assert_eq!(plan["installed_version"], original["version"]);
+    install(&app, &admin, &plan, 200).await;
+    let active = installed(&app, &admin).await.unwrap();
+    assert_ne!(active["generation"], first["generation"]);
+    assert_eq!(active["name"], updated["name"]);
+    assert_eq!(active["rollback"], true);
+    let endpoint = app.plugins.endpoint(ID).await.unwrap();
+
+    let mut incompatible = updated.clone();
+    incompatible["version"] = json!("999.0.0");
+    let package = archive(&incompatible, &program, false)?;
+    let plan = request(&app, &admin, "POST", PREVIEW, package, 200).await;
+    let failure = install(&app, &admin, &plan, 400).await;
+    assert!(failure["error"].as_str().unwrap().contains("握手"));
+    assert_eq!(
+        installed(&app, &admin).await.unwrap()["generation"],
+        active["generation"]
+    );
+    endpoint
+        .request(Method::GET, "/v1/health")
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(on_disk(&current)?, updated);
+    assert_eq!(on_disk(&backup)?, original);
+
+    let path = format!("/api/plugins/{ID}");
+    let rollback = format!("{path}/rollback");
+    request(&app, &admin, "POST", &rollback, Json(json!({})), 200).await;
+    let restored = installed(&app, &admin).await.unwrap();
+    assert_eq!(restored["status"], "ready");
+    assert_eq!(restored["name"], original["name"]);
+    assert_eq!(on_disk(&current)?, original);
+    request(&app, &admin, "DELETE", &path, Json(json!({})), 200).await;
+    assert!(installed(&app, &admin).await.is_none());
+    assert!(!current.exists() && !backup.exists());
+    app.plugins.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrades_and_restarts_cannot_publish_saved_secrets() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (app, admin) = initialized(dir.path()).await?;
+    let mut original = manifest();
+    original["settings"] = json!([
+        {"key":"token","type":"string","required":true,"label":"令牌"},
+        {"key":"name","type":"string","label":"名称"}
+    ]);
+    let mut private = original.clone();
+    private["settings"][0]["type"] = json!("secret");
+    private["source"]["fields"] = json!([{"key":"key","type":"secret","label":"密钥"}]);
+    // 首次缺少必填设置，插件保持停用。安装、回滚也必须检查这一状态。
+    for spec in [&original, &private] {
+        let package = archive(spec, b"fixture", false)?;
+        let plan = request(&app, &admin, "POST", PREVIEW, package, 200).await;
+        install(&app, &admin, &plan, 200).await;
+    }
+    let settings = format!("/api/plugins/{ID}/settings");
+    let patch = Json(json!({"settings":{"token":"plugin-secret", "name":"display"}}));
+    request(&app, &admin, "PATCH", &settings, patch, 200).await;
+    let active = installed(&app, &admin).await.unwrap();
+    assert_eq!(active["settings"], json!({"token":true,"name":"display"}));
+    let rollback = format!("/api/plugins/{ID}/rollback");
+    request(&app, &admin, "POST", &rollback, Json(json!({})), 400).await;
+
+    let site = json!({"name":"示例", "plugin":ID, "fields":{"key":"instance-secret"}});
+    let mut body = json!({"name":"测试", "content":json!({"api_site":{"demo":site}}).to_string()});
+    let path = "/api/subscriptions";
+    let result = request(&app, &admin, "POST", path, Json(&body), 200).await;
+    body["id"] = result["id"].clone();
+    let mut conflict = private.clone();
+    conflict["source"]["fields"][0]["type"] = json!("string");
+    let package = archive(&conflict, b"fixture", false)?;
+    let plan = request(&app, &admin, "POST", PREVIEW, package, 200).await;
+    let rejected = install(&app, &admin, &plan, 400).await;
+    assert!(rejected["error"].as_str().unwrap().contains("私密字段"));
+    app.plugins.shutdown().await;
+    sqlx::query("UPDATE plugins SET enabled=1 WHERE id=?")
+        .bind(ID)
+        .execute(&app.db)
+        .await?;
+    app.db.close().await;
+    drop(app);
+
+    // 模拟更换镜像或离线改动清单后重启，绕过管理页的安装检查。
+    conflict["settings"] = original["settings"].clone();
+    let file = dir
+        .path()
+        .join("plugins/sources")
+        .join(ID)
+        .join("plugin.json");
+    fs::write(file, serde_json::to_vec(&conflict)?)?;
+    let app = App::new(dir.path().into(), true, String::new()).await?;
+    let failed = installed(&app, &admin).await.unwrap();
+    assert_eq!(failed["status"], "faulted");
+    assert!(failed["message"].as_str().unwrap().contains("私密字段"));
+    assert!(!failed.to_string().contains("plugin-secret"));
+    let patch = Json(json!({"settings":{"name":"other"}}));
+    request(&app, &admin, "PATCH", &settings, patch, 400).await;
+    request(&app, &admin, "POST", path, Json(body), 400).await;
+    let (saved, fields, config): (String, String, String) = sqlx::query_as(
+        "SELECT p.settings,s.plugin_fields,sub.config FROM sources s JOIN plugins p ON p.id=s.plugin_id \
+         JOIN subscriptions sub ON sub.id=s.subscription_id WHERE p.id=?",
+    ).bind(ID).fetch_one(&app.db).await?;
+    assert!(saved.starts_with("v1:") && fields.starts_with("v1:"));
+    assert!(!config.contains("instance-secret"));
+    app.plugins.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn preview_rejects_links_truncated_archives_and_wrong_digests() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (app, admin) = initialized(dir.path()).await?;
+    let link = archive(&manifest(), b"fixture", true)?;
+    request(&app, &admin, "POST", PREVIEW, link, 400).await;
+    let package = archive(&manifest(), b"fixture", false)?;
+    let user = Json(json!({"username":"member", "password":"member-test"}));
+    request(&app, &admin, "POST", "/api/users", user, 200).await;
+    let (member, _) = auth::login(&app, "member", "member-test", false).await?;
+    request(&app, &member, "POST", PREVIEW, package.clone(), 403).await;
+    let truncated = package.slice(..package.len() - 2);
+    request(&app, &admin, "POST", PREVIEW, truncated, 400).await;
+
+    let size = package.len();
+    let digest = hash(&package);
+    let mock = Router::new().route("/pkg", get(move || async move { package }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/pkg", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await });
+    for data in [
+        json!({"url":url,"sha256":"0".repeat(64),"size":size}),
+        json!({"url":url,"sha256":digest,"size":size+1}),
+        json!({"url":url,"sha256":digest,"size":size,"id":"another"}),
+        json!({"url":url,"sha256":"0".repeat(64)}),
+        json!({"url":"file:///package.tar.gz"}),
+    ] {
+        request(&app, &admin, "POST", PREVIEW, Json(data), 400).await;
+    }
+    let direct = Json(json!({"url":url,"sha256":digest}));
+    let plan = request(&app, &admin, "POST", PREVIEW, direct, 200).await;
+    assert_eq!(plan["sha256"], digest);
+    assert!(installed(&app, &admin).await.is_none());
+    server.abort();
+    app.plugins.shutdown().await;
+    Ok(())
+}
