@@ -100,7 +100,7 @@ function Catalog({
   if (error)
     return (
       <Notice kind="error">
-        {error}
+        {error}。也可通过下载地址或本地文件安装。
         <button
           className="inline-action"
           onClick={() => setReload((n) => n + 1)}

@@ -68,9 +68,11 @@ impl PluginManifest {
                 if !matches!(source.instances.as_str(), "single" | "multiple") {
                     return Err(ValidationError::new("instances", "实例模式无效"));
                 }
+                validate_hint("subscription_hint", source.subscription_hint.as_deref())?;
                 validate_fields(&source.fields)
             }
             (PluginKind::Service, None, Some(service)) => {
+                validate_hint("connection_hint", service.connection_hint.as_deref())?;
                 let mut paths = HashSet::new();
                 if service.mounts.is_empty()
                     || service
@@ -88,6 +90,13 @@ impl PluginManifest {
             _ => Err(ValidationError::new("kind", "插件类型与清单配置不一致")),
         }
     }
+}
+
+fn validate_hint(field: &'static str, hint: Option<&str>) -> Result<(), ValidationError> {
+    if hint.is_some_and(|hint| hint.trim().is_empty() || hint.len() > 512) {
+        return Err(ValidationError::new(field, "提示不能为空且最多 512 字节"));
+    }
+    Ok(())
 }
 
 fn validate_fields(fields: &[SettingField]) -> Result<(), ValidationError> {
@@ -155,6 +164,9 @@ pub struct SettingField {
 pub struct SourceManifest {
     #[serde(default = "multiple_instances")]
     pub instances: String,
+    /// 声明支持解析订阅，并说明该插件接受的格式。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_hint: Option<String>,
     #[serde(default)]
     pub fields: Vec<SettingField>,
 }
@@ -167,6 +179,9 @@ fn multiple_instances() -> String {
 pub struct ServiceManifest {
     #[serde(default)]
     pub mounts: Vec<ServiceMount>,
+    /// 面向管理员的客户端连接说明。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,6 +347,7 @@ mod tests {
             source: None,
             service: Some(ServiceManifest {
                 mounts: vec![ServiceMount::Path("/v".into())],
+                connection_hint: None,
             }),
         };
         assert!(manifest.validate().is_ok());

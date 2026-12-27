@@ -2612,7 +2612,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tv-plugin-fntv"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2626,10 +2626,11 @@ dependencies = [
 
 [[package]]
 name = "tv-plugin-lunatv"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bs58",
  "reqwest",
  "serde",
  "serde_json",
@@ -2674,7 +2675,6 @@ dependencies = [
  "argon2",
  "async-stream",
  "axum",
- "bs58",
  "bytes",
  "flate2",
  "futures-util",

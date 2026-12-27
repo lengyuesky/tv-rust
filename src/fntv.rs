@@ -991,8 +991,13 @@ pub(crate) async fn execute(
             .await
             .map_err(|_| Error::bad("请求过大"))?;
         let v: Value = serde_json::from_slice(&bytes).map_err(|_| Error::bad("登录请求无效"))?;
-        let (token, _) =
-            auth::login(app, &text(&v, "username"), &text(&v, "password"), true).await?;
+        let (token, _) = auth::login_for(
+            app,
+            &text(&v, "username"),
+            &text(&v, "password"),
+            Some(plugin),
+        )
+        .await?;
         let mut response = data(json!({"code":0, "msg":"", "data":{"token":token}}));
         response
             .headers_mut()

@@ -1,7 +1,7 @@
 {
   "id": "lunatv",
   "name": "LunaTV 影视源",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "kind": "source",
   "protocol": 1,
   "description": "兼容 api_site / MacCMS JSON API 的影视源适配器",
@@ -12,6 +12,7 @@
   "settings": [],
   "source": {
     "instances": "multiple",
+    "subscription_hint": "支持含 api_site 的 LunaTV JSON 或 Base58 文本，也可填写返回上述内容的订阅地址。",
     "fields": [
       {
         "key": "api",

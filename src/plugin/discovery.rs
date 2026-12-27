@@ -25,7 +25,6 @@ pub(super) struct Package {
     pub manifest: PluginManifest,
     pub directory: PathBuf,
     pub origin: &'static str,
-    development_bin: Option<PathBuf>,
 }
 
 impl Package {
@@ -37,32 +36,20 @@ impl Package {
     }
 
     pub fn executable(&self) -> Result<PathBuf> {
-        let mut path = if let Some(directory) = &self.development_bin {
-            // cargo build 的可执行文件与宿主同级，开发机器可以是 macOS。
-            directory.join(format!("tv-plugin-{}", self.manifest.id))
-        } else {
-            let entry = self
-                .manifest
-                .entry
-                .get(&target())
-                .context("插件缺少本机架构的入口")?;
-            let mut path = self.directory.clone();
-            for component in Path::new(entry).components() {
-                path.push(component);
-                ensure!(
-                    !fs::symlink_metadata(&path)
-                        .context("插件入口不存在")?
-                        .is_symlink(),
-                    "插件入口不能包含符号链接"
-                );
-            }
-            path
-        };
-        if self.development_bin.is_some()
-            && !path.exists()
-            && let Some(entry) = self.manifest.entry.values().next()
-        {
-            path.set_file_name(Path::new(entry).file_name().context("插件入口文件名无效")?);
+        let entry = self
+            .manifest
+            .entry
+            .get(&target())
+            .context("插件缺少本机架构的入口")?;
+        let mut path = self.directory.clone();
+        for component in Path::new(entry).components() {
+            path.push(component);
+            ensure!(
+                !fs::symlink_metadata(&path)
+                    .context("插件入口不存在")?
+                    .is_symlink(),
+                "插件入口不能包含符号链接"
+            );
         }
         let metadata = fs::symlink_metadata(&path).context("未找到插件程序，请先构建插件")?;
         ensure!(
@@ -76,7 +63,6 @@ impl Package {
 pub(super) struct Directory {
     path: PathBuf,
     origin: &'static str,
-    development_bin: Option<PathBuf>,
 }
 
 impl Directory {
@@ -84,26 +70,11 @@ impl Directory {
         let mut roots = vec![Self {
             path: data_dir.join("plugins"),
             origin: "local",
-            development_bin: None,
         }];
-        if let Some(root) = env::var_os("TV_BUNDLED_PLUGINS") {
-            if !root.is_empty() {
-                roots.push(Self {
-                    path: std::path::absolute(root)?,
-                    origin: "bundled",
-                    development_bin: None,
-                });
-            }
-        } else if cfg!(debug_assertions) {
-            let executable = env::current_exe()?;
-            let mut directory = executable.parent().context("无法定位调试目录")?;
-            if directory.ends_with("deps") {
-                directory = directory.parent().context("无法定位测试程序目录")?;
-            }
+        if let Some(root) = env::var_os("TV_BUNDLED_PLUGINS").filter(|path| !path.is_empty()) {
             roots.push(Self {
-                path: Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins"),
-                origin: "development",
-                development_bin: Some(directory.to_owned()),
+                path: std::path::absolute(root)?,
+                origin: "bundled",
             });
         }
         Ok(roots)
@@ -163,7 +134,6 @@ impl Directory {
                 manifest,
                 directory,
                 origin: self.origin,
-                development_bin: self.development_bin.clone(),
             });
         }
         Ok(package)

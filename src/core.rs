@@ -227,13 +227,14 @@ impl App {
             (5, include_str!("../migrations/0005.sql")),
             (6, include_str!("../migrations/0006.sql")),
             (7, include_str!("../migrations/0007.sql")),
+            (8, include_str!("../migrations/0008.sql")),
         ] {
             if schema < version {
                 sqlx::raw_sql(migration).execute(&mut *tx).await?;
             }
         }
-        if schema < 7 {
-            sqlx::query("PRAGMA user_version=7")
+        if schema < 8 {
+            sqlx::query("PRAGMA user_version=8")
                 .execute(&mut *tx)
                 .await?;
         }

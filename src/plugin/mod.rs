@@ -20,7 +20,7 @@ use serde::Serialize;
 use sqlx::SqlitePool;
 use tempfile::TempDir;
 use tokio::{
-    sync::{Mutex, MutexGuard, RwLock},
+    sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard},
     time::Instant,
 };
 use tv_plugin_proto::{ConfigureRequest, NetworkConfig, PluginKind, PluginManifest, PluginStatus};
@@ -70,6 +70,8 @@ pub struct PluginInfo {
     pub uptime_ms: u64,
     pub generation: u64,
     pub mounts: Vec<String>,
+    pub subscription_hint: Option<String>,
+    pub connection_hint: Option<String>,
     pub origin: &'static str,
 }
 
@@ -99,6 +101,14 @@ impl Entry {
                 .map_or(0, |p| p.started.elapsed().as_millis() as u64),
             generation: self.process.as_ref().map_or(0, |p| p.endpoint.generation),
             mounts: self.package.mounts().map(str::to_owned).collect(),
+            subscription_hint: manifest
+                .source
+                .as_ref()
+                .and_then(|s| s.subscription_hint.clone()),
+            connection_hint: manifest
+                .service
+                .as_ref()
+                .and_then(|s| s.connection_hint.clone()),
             origin: self.package.origin,
         }
     }
@@ -152,6 +162,18 @@ impl PluginManager {
     pub async fn endpoint(&self, id: &str) -> Option<Endpoint> {
         let registry = self.0.plugins.read().await;
         Some(registry.get(id)?.process.as_ref()?.endpoint.clone())
+    }
+
+    /// 只在提交订阅事务时短暂固定进程代次，解析期间仍允许停用或重启插件。
+    pub(crate) async fn guard_endpoint(
+        &self,
+        endpoint: &Endpoint,
+    ) -> Option<RwLockReadGuard<'_, Endpoint>> {
+        RwLockReadGuard::try_map(self.0.plugins.read().await, |registry| {
+            let current = &registry.get(&endpoint.id)?.process.as_ref()?.endpoint;
+            (current.generation == endpoint.generation).then_some(current)
+        })
+        .ok()
     }
 
     pub async fn endpoint_for_token(&self, token: &str) -> Option<Endpoint> {

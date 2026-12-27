@@ -48,7 +48,7 @@ async fn main() -> anyhow::Result<()> {
     let address = std::env::var("TV_BIND").unwrap_or_else(|_| "0.0.0.0:3000".into());
     let web = std::env::var("TV_WEB_DIR").unwrap_or_else(|_| "web/dist".into());
     let listener = tokio::net::TcpListener::bind(&address).await?;
-    tracing::info!(address=%listener.local_addr()?,"TV Rust 已启动；首次使用请在网页设置管理员并导入订阅");
+    tracing::info!(address=%listener.local_addr()?,"TV Rust 已启动，首次使用请在网页设置管理员并按需安装插件");
     let maintenance = tokio::spawn(catalog::maintenance(app.clone()));
     let result = axum::serve(listener, tv_rust::router(app.clone(), &web))
         .with_graceful_shutdown(shutdown_signal())

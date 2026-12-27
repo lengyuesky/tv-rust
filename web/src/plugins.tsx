@@ -25,15 +25,24 @@ type Plugin = {
   name: string;
   kind: "source" | "service";
   version: string;
-  origin: "development" | "bundled" | "local";
+  origin: "bundled" | "local";
   status: "ready" | "starting" | "stopped" | "faulted";
   enabled: boolean;
   message: string;
   mounts: string[];
   instances: number;
+  subscription_hint: string | null;
   fields: Field[];
   settings: Record<string, string | number | boolean | null>;
   rollback: boolean;
+};
+
+export type SubscriptionImporter = { id: string; name: string; hint: string };
+export type ClientService = {
+  id: string;
+  name: string;
+  mounts: string[];
+  connection_hint: string | null;
 };
 
 type Overview = { plugins: Plugin[]; index_url: string };
@@ -44,8 +53,7 @@ const statusLabel = {
   faulted: "故障",
 };
 const originLabel = {
-  development: "开发版",
-  bundled: "随附",
+  bundled: "外部目录",
   local: "本地安装",
 };
 const actions = {
@@ -111,39 +119,18 @@ function readSettings(fields: Field[], data: FormData) {
 function impact(plugin: Plugin, action: "rollback" | "disable" | "uninstall") {
   if (action === "rollback") return "将恢复上一版本并沿用当前设置。";
   if (action === "uninstall")
-    return "将移除本地安装包并保留配置和订阅。有随附版本时将恢复使用该版本，否则依赖此插件的功能将停用。";
+    return "将移除本地安装包，保留配置、订阅和观看记录。缺少相同 ID 的插件时，相关功能会停用。";
   if (plugin.kind === "service") return "客户端将无法通过这个插件连接服务器。";
   return "依赖此插件的 " + plugin.instances + " 个视频源将无法搜索与播放。";
 }
 
-export function FntvStatus({ admin }: { admin: boolean }) {
-  const [unavailable, setUnavailable] = useState(false);
-  useEffect(() => {
-    const controller = new AbortController();
-    api("/health", "GET", undefined, false, controller.signal)
-      .then(({ plugins }) => {
-        if (!controller.signal.aborted && plugins)
-          setUnavailable(plugins.fntv !== "ready");
-      })
-      .catch(() => {});
-    return () => controller.abort();
-  }, []);
-  if (!unavailable) return null;
-  return (
-    <Notice>
-      飞牛播放器服务未就绪，暂时无法连接。
-      {admin ? (
-        <a className="source-plugin" href="#/settings/plugins">
-          查看插件状态
-        </a>
-      ) : (
-        "请联系管理员。"
-      )}
-    </Notice>
-  );
-}
-
-export function PluginsPage() {
+export function PluginsPage({
+  onImport,
+  importing,
+}: {
+  onImport: (plugin: SubscriptionImporter) => void;
+  importing: boolean;
+}) {
   const [overview, setOverview] = useState<Overview>();
   const [loadError, setLoadError] = useState("");
   const [dialog, setDialog] = useState<Dialog | null>(null);
@@ -153,7 +140,7 @@ export function PluginsPage() {
 
   // 打开表单或执行写操作时暂停轮询，防止旧请求覆盖操作后的状态。
   useEffect(() => {
-    if (dialog || busy) return;
+    if (dialog || busy || importing) return;
     const controller = new AbortController();
     const { signal } = controller;
     let timer: number;
@@ -181,7 +168,7 @@ export function PluginsPage() {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [dialog, busy, reload]);
+  }, [dialog, busy, importing, reload]);
 
   function show(dialog: Dialog | null) {
     if (dialog) clearToasts();
@@ -246,7 +233,7 @@ export function PluginsPage() {
       {!overview && !loadError && <Busy />}
       {overview && !overview.plugins.length && (
         <Notice>
-          安装影视源插件即可导入订阅。客户端服务插件可为对应的播放器提供连接。
+          安装支持订阅导入的影视源插件后，可在这里导入订阅。使用外部播放器时，再安装对应的客户端服务插件。
         </Notice>
       )}
       <div className="subscription-list" aria-busy={busy}>
@@ -281,6 +268,24 @@ export function PluginsPage() {
               {plugin.message && <p className="text-error">{plugin.message}</p>}
             </div>
             <div className="plugin-actions">
+              {plugin.kind === "source" &&
+                plugin.status === "ready" &&
+                typeof plugin.subscription_hint === "string" && (
+                  <button
+                    className="outline"
+                    disabled={busy}
+                    onClick={() =>
+                      onImport({
+                        id: plugin.id,
+                        name: plugin.name,
+                        hint: plugin.subscription_hint ?? "",
+                      })
+                    }
+                  >
+                    <Plus size={14} />
+                    导入订阅
+                  </button>
+                )}
               {plugin.fields.length > 0 && (
                 <button
                   className="ghost"
@@ -338,12 +343,10 @@ export function PluginsPage() {
           </article>
         ))}
       </div>
-      {overview && (
+      {overview?.plugins.some((plugin) => plugin.instances > 0) && (
         <p className="plugin-help">
-          <a href="#/settings/sources">订阅与视频源</a> 默认使用{" "}
-          <code>lunatv</code>。其他影视源插件可在订阅的 <code>api_site</code>{" "}
-          条目中用 <code>plugin</code> 指定插件 ID，用 <code>fields</code>{" "}
-          填写实例配置。
+          在<a href="#/settings/sources">订阅与视频源</a>
+          中分配订阅权限、启用或停用视频源。
         </p>
       )}
       {dialog?.action === "install" && (

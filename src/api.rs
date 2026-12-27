@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
+use tv_plugin_proto::{PluginKind, PluginStatus};
 
 pub async fn handle(State(app): State<App>, request: Request) -> Response {
     inner(&app, request)
@@ -82,7 +83,6 @@ async fn inner(app: &App, request: Request) -> Result<Response> {
             .statuses()
             .await
             .into_iter()
-            .filter(|entry| matches!(entry.id.as_str(), "lunatv" | "fntv"))
             .map(|entry| (entry.id, json!(entry.status)))
             .collect::<serde_json::Map<_, _>>();
         return Ok(json_response(
@@ -124,6 +124,10 @@ async fn inner(app: &App, request: Request) -> Result<Response> {
         let limit = if binary {
             auth::identity(app, &headers).await?.admin()?;
             crate::plugin_store::UPLOAD_LIMIT
+        } else if path == "/api/subscriptions" && method == Method::POST {
+            auth::identity(app, &headers).await?.admin()?;
+            // 4 MiB 原文经 JSON 转义后，单个字符最多占 6 字节，另留外层字段空间。
+            6 * 4 * 1024 * 1024 + 64 * 1024
         } else {
             4 * 1024 * 1024
         };
@@ -160,8 +164,12 @@ async fn inner(app: &App, request: Request) -> Result<Response> {
     }
     match (method.as_str(), path.as_str()) {
         ("GET", "/api/me") => {
+            let services: Vec<_> = app.plugins.statuses().await.into_iter()
+                .filter(|entry| entry.kind == PluginKind::Service && entry.status == PluginStatus::Ready)
+                .map(|entry| json!({"id":entry.id, "name":entry.name, "mounts":entry.mounts, "connection_hint":entry.connection_hint}))
+                .collect();
             return Ok(json_response(
-                json!({"preferences":preferences::get(app,&who.user.id).await?,"user":who.user,"forbid_proxy":*app.forbid_proxy.borrow(),"public_url":app.public_url,"version":env!("CARGO_PKG_VERSION"),"build_revision":build_revision()}),
+                json!({"preferences":preferences::get(app,&who.user.id).await?,"user":who.user,"forbid_proxy":*app.forbid_proxy.borrow(),"public_url":app.public_url,"version":env!("CARGO_PKG_VERSION"),"build_revision":build_revision(),"services":services}),
             ));
         }
         ("PATCH", "/api/me/preferences") => {

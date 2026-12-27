@@ -41,7 +41,11 @@ import {
 } from "lucide-react";
 import "./style.css";
 import { api } from "./api";
-import { FntvStatus, PluginsPage } from "./plugins";
+import {
+  PluginsPage,
+  type ClientService,
+  type SubscriptionImporter,
+} from "./plugins";
 import { Poster } from "./poster";
 import { mergeSearchItems } from "./search";
 import {
@@ -180,7 +184,7 @@ function Login({ setup, onLogin }: { setup: boolean; onLogin: () => void }) {
             在这里继续。
           </h1>
           <p>
-            从一份订阅开始。
+            添加你喜欢的片源。
             <br />
             收藏、观看，在你的设备间自由接续。
           </p>
@@ -189,7 +193,7 @@ function Login({ setup, onLogin }: { setup: boolean; onLogin: () => void }) {
             <div className="orbit-dot" />
           </div>
         </div>
-        <small>Rust 驱动 · 直链优先 · 飞牛播放器</small>
+        <small>Rust 驱动 · 直链优先</small>
       </div>
       <div className="login-form">
         <div>
@@ -197,7 +201,7 @@ function Login({ setup, onLogin }: { setup: boolean; onLogin: () => void }) {
           <h2>{setup ? "创建你的放映室" : "欢迎回来"}</h2>
           <p>
             {setup
-              ? "设置管理员账号，之后即可导入你的视频源。"
+              ? "创建管理员账号后，在插件管理中安装影视源插件。"
               : "登录后，接着看你的好故事。"}
           </p>
           <form onSubmit={submit}>
@@ -238,8 +242,8 @@ function Login({ setup, onLogin }: { setup: boolean; onLogin: () => void }) {
           </form>
           <p className="form-foot">
             {setup
-              ? "首次启动没有预置视频源。"
-              : "网页和飞牛播放器使用同一套账号。"}
+              ? "管理员可以为家庭成员分配订阅。"
+              : "请使用管理员为你创建的账号登录。"}
           </p>
         </div>
       </div>
@@ -395,7 +399,7 @@ function Home({ me }: { me: Obj }) {
             </span>
             <span>
               <MonitorPlay size={14} />
-              网页与飞牛接续
+              跨设备续播
             </span>
             <span>
               <ShieldCheck size={14} />
@@ -428,14 +432,14 @@ function Home({ me }: { me: Obj }) {
             <strong>你的片源，由你选择</strong>
             <p>
               {me.user.admin
-                ? "导入一份订阅，即可聚合搜索其中的视频源。"
+                ? "在插件管理中安装或启用影视源插件，再通过插件导入订阅。"
                 : "当前账号没有可用源，请管理员导入或分配订阅。"}
             </p>
           </div>
           {me.user.admin && (
-            <button className="outline" onClick={() => go("/settings/sources")}>
-              <Plus size={16} />
-              导入订阅
+            <button className="outline" onClick={() => go("/settings/plugins")}>
+              <Settings size={16} />
+              插件管理
             </button>
           )}
         </div>
@@ -988,7 +992,7 @@ const Player = forwardRef<PlayerHandle, PlayerProps>(function Player(
             else
               setError(
                 data.type === Hls.ErrorTypes.MEDIA_ERROR
-                  ? "浏览器无法解码此媒体，请换源或使用飞牛播放器。"
+                  ? "浏览器无法解码此媒体，请换源或使用兼容的播放器。"
                   : "视频资源加载失败，请重试或换源。",
               );
           });
@@ -2092,8 +2096,8 @@ function Collection({ kind }: { kind: "favorites" | "history" }) {
         </h1>
         <p>
           {kind === "favorites"
-            ? "你的收藏会同步到飞牛播放器。"
-            : "播放进度按账号保存，在网页与飞牛之间接续。"}
+            ? "使用相同账号，可在其他设备查看收藏。"
+            : "播放进度按账号保存，可跨设备续播。"}
         </p>
       </div>
       {error && <Notice kind="error">{error}</Notice>}
@@ -2133,10 +2137,11 @@ function Collection({ kind }: { kind: "favorites" | "history" }) {
     </>
   );
 }
-function Logs() {
+function Logs({ services }: { services: ClientService[] }) {
   const [data, setData] = useState<Obj | null>(null),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
+  const clients = new Map(services.map(({ id, name }) => [id, name]));
   const load = () => {
     setBusy(true);
     api("/logs")
@@ -2206,7 +2211,10 @@ function Logs() {
               </div>
               <div className="log-meta">
                 <span>
-                  {p.client === "fntv" ? "飞牛播放器" : "网页"} · {p.username}
+                  {p.client === "web"
+                    ? "网页"
+                    : clients.get(p.client) || p.client}{" "}
+                  · {p.username}
                 </span>
                 <span>{p.source}</span>
                 <span>{labels[p.state] || p.state}</span>
@@ -2238,16 +2246,16 @@ function Logs() {
                   ))}
                 </ol>
               </details>
-              {p.client === "fntv" && p.mine && !p.ended && (
+              {clients.has(p.client) && p.mine && !p.ended && (
                 <div className="log-retry">
                   <button
                     className="ghost"
                     disabled={data.forbid_proxy || p.mode === "proxy"}
                     onClick={() => retry(p.id)}
                   >
-                    为飞牛准备转发重试
+                    准备转发重试
                   </button>
-                  <small>选择后，在飞牛播放器中重试当前影片。</small>
+                  <small>选择后，在播放器中重试当前影片。</small>
                 </div>
               )}
             </article>
@@ -2375,13 +2383,13 @@ function SettingsPage({
         ["images", "封面设置"],
         ["playback", "播放设置"],
         ["users", "家庭账号"],
-        ["connection", "飞牛与数据"],
+        ["connection", "客户端与数据"],
         ["account", "我的账号"],
       ]
     : [
         ["images", "封面设置"],
         ["playback", "播放设置"],
-        ["connection", "飞牛连接"],
+        ["connection", "客户端连接"],
         ["account", "我的账号"],
       ];
   // 当前标签来自地址，刷新、后退和分享链接都能回到同一处。
@@ -2399,7 +2407,7 @@ function SettingsPage({
       null,
     ),
     [removingUser, setRemovingUser] = useState<Obj | null>(null),
-    [importing, setImporting] = useState(false),
+    [importing, setImporting] = useState<SubscriptionImporter | null>(null),
     [mode, setMode] = useState("url");
   const [usage, setUsage] = useState<SubscriptionUsage>(allUsers),
     [editingUsage, setEditingUsage] = useState<Obj | null>(null),
@@ -2410,35 +2418,55 @@ function SettingsPage({
   useEffect(() => {
     setImagePreferences(JSON.parse(savedPreferences));
   }, [savedPreferences]);
-  const openImport = () => {
-    setUsage(allUsers());
-    setError("");
-    setImporting(true);
-  };
   const [name, setName] = useState(""),
     [url, setUrl] = useState(""),
     [content, setContent] = useState(""),
     [username, setUsername] = useState(""),
     [password, setPassword] = useState(""),
     [oldPassword, setOldPassword] = useState("");
-  const actionBusy = useRef(false);
-  const load = useCallback(async () => {
-    if (me.user.admin) {
-      const [subscriptions, users] = await Promise.allSettled([
-        api("/subscriptions"),
-        api("/users"),
-      ]);
-      if (subscriptions.status === "fulfilled") setData(subscriptions.value);
-      if (users.status === "fulfilled") setUsers(users.value);
-      if (subscriptions.status === "rejected") throw subscriptions.reason;
-      if (users.status === "rejected") throw users.reason;
-    }
-  }, [me.user.admin]);
+  const openImport = (plugin: SubscriptionImporter) => {
+    clearToasts();
+    setMode("url");
+    setUsage(allUsers());
+    setError("");
+    setImporting(plugin);
+  };
+  const closeImport = useCallback(() => {
+    setImporting(null);
+    setName("");
+    setUrl("");
+    setContent("");
+    setError("");
+  }, []);
   useEffect(() => {
-    if (tab === "sources" || tab === "users") {
-      void load().catch((e) => setError(e.message));
-    }
-  }, [load, tab]);
+    if (tab !== "plugins" && importing) closeImport();
+  }, [tab, importing, closeImport]);
+  const actionBusy = useRef(false);
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      if (me.user.admin && ["sources", "users", "plugins"].includes(tab)) {
+        const [subscriptions, users] = await Promise.allSettled([
+          tab === "sources"
+            ? api("/subscriptions", "GET", undefined, false, signal)
+            : null,
+          api("/users", "GET", undefined, false, signal),
+        ]);
+        if (signal?.aborted) return;
+        if (subscriptions.status === "fulfilled" && subscriptions.value)
+          setData(subscriptions.value);
+        if (users.status === "fulfilled") setUsers(users.value);
+        if (subscriptions.status === "rejected") throw subscriptions.reason;
+        if (users.status === "rejected") throw users.reason;
+      }
+    },
+    [me.user.admin, tab],
+  );
+  useEffect(() => {
+    const controller = new AbortController();
+    setData(null);
+    void load(controller.signal).catch((error) => setError(error.message));
+    return () => controller.abort();
+  }, [load]);
   const action = async (fn: () => Promise<unknown>, success = "已保存") => {
     if (actionBusy.current) return;
     actionBusy.current = true;
@@ -2447,7 +2475,7 @@ function SettingsPage({
     clearToasts();
     try {
       await fn();
-      await load();
+      if (tab !== "plugins") await load();
       toast(success);
     } catch (e) {
       setError((e as Error).message);
@@ -2462,6 +2490,15 @@ function SettingsPage({
       refreshMe();
     });
   const connection = me.public_url || location.origin;
+  const services: ClientService[] = me.services ?? [];
+  const importers: SubscriptionImporter[] = data?.importers ?? [];
+  const importerNames = new Map(importers.map(({ id, name }) => [id, name]));
+  const pluginLink = (
+    <a className="outline button-link" href="#/settings/plugins">
+      前往插件管理
+      <ArrowRight size={16} />
+    </a>
+  );
   const canFilterSources = data?.sources.length > 8;
   const keyword = canFilterSources ? sourceFilter.trim().toLowerCase() : "";
   const visibleSources: Obj[] = (data?.sources || []).filter(
@@ -2500,30 +2537,22 @@ function SettingsPage({
       {error && !importing && !editingUsage && (
         <Notice kind="error">{error}</Notice>
       )}
-      {tab === "plugins" && me.user.admin && <PluginsPage />}
+      {tab === "plugins" && me.user.admin && (
+        <PluginsPage onImport={openImport} importing={!!importing} />
+      )}
       {tab === "sources" && me.user.admin && (
         <>
           <div className="section-title">
             <h2>配置订阅</h2>
-            <button className="primary" onClick={openImport}>
-              <Plus size={16} />
-              导入订阅
-            </button>
+            {!!data?.subscriptions.length && pluginLink}
           </div>
           {!data ? (
-            <Busy />
+            !error && <Busy />
           ) : !data.subscriptions.length ? (
-            <Empty
-              title="从你的第一份订阅开始"
-              action={
-                <button className="outline" onClick={openImport}>
-                  <Plus size={16} />
-                  添加订阅
-                </button>
-              }
-            >
-              支持 LunaTV JSON、Base58
-              文本和远程订阅地址。你决定启用哪些视频源。
+            <Empty title="还没有订阅" action={pluginLink}>
+              {importers.length
+                ? "请在插件管理中找到对应的影视源插件，点击“导入订阅”。"
+                : "请先安装或启用支持订阅导入的影视源插件。"}
             </Empty>
           ) : (
             <div className="subscription-list">
@@ -2535,9 +2564,25 @@ function SettingsPage({
                   <div className="subscription-main">
                     <h3>{s.name}</h3>
                     <p className="url">{s.url || "本地文本配置"}</p>
+                    {s.plugin_id ? (
+                      <p>
+                        <a className="source-plugin" href="#/settings/plugins">
+                          {importerNames.get(s.plugin_id) ||
+                            s.plugin_id + " · 请安装或启用支持订阅导入的版本"}
+                        </a>
+                      </p>
+                    ) : (
+                      <p className="text-error">
+                        这份旧订阅包含多个插件的来源。请按插件拆分后分别导入。
+                      </p>
+                    )}
                     <small>
-                      上次成功 {date(s.updated_at)} · 刷新间隔{" "}
-                      {Math.round(s.interval_seconds / 60)} 分钟
+                      上次成功 {date(s.updated_at)}
+                      {s.url &&
+                        importerNames.has(s.plugin_id) &&
+                        " · 刷新间隔 " +
+                          Math.round(s.interval_seconds / 60) +
+                          " 分钟"}
                     </small>
                     <small className="subscription-usage">
                       {s.usage.mode === "all"
@@ -2567,7 +2612,7 @@ function SettingsPage({
                   <button
                     className="icon-button"
                     title="刷新订阅"
-                    disabled={busy || !s.url}
+                    disabled={busy || !s.url || !importerNames.has(s.plugin_id)}
                     onClick={() =>
                       action(
                         () =>
@@ -2600,11 +2645,14 @@ function SettingsPage({
                 <h2>
                   视频源{" "}
                   <span>
-                    已启用{" "}
+                    可用{" "}
                     {
                       data.sources.filter(
                         (s: Obj) =>
-                          s.enabled && s.present && s.upstream_enabled,
+                          s.plugin_ready &&
+                          s.enabled &&
+                          s.present &&
+                          s.upstream_enabled,
                       ).length
                     }{" "}
                     / {data.sources.length}
@@ -2747,9 +2795,7 @@ function SettingsPage({
                 }
                 placeholder="https://proxy.example.com/fetch?url="
               />
-              <small>
-                与 LunaTV 格式一致，在此前缀后追加编码后的原始图片地址。
-              </small>
+              <small>在此前缀后追加编码后的原始图片地址。</small>
             </label>
           )}
           <p className="small muted">
@@ -2778,7 +2824,7 @@ function SettingsPage({
             <div>
               <h3>禁止转发</h3>
               <p>
-                开启后，网页和飞牛都只能直链播放。直链失败时显示错误，不再自动或手动转发。
+                开启后，网页和客户端只能直链播放。直链失败时显示错误，不再自动或手动转发。
               </p>
               <small>开启会终止正在进行的转发；关闭后仍保持直链优先。</small>
             </div>
@@ -2909,38 +2955,52 @@ function SettingsPage({
             <div className="icon-block">
               <MonitorPlay size={25} />
             </div>
-            <h3>连接飞牛播放器</h3>
-            <FntvStatus admin={me.user.admin} />
-            <p>在飞牛中添加服务器，填写下面的地址，并使用当前账号登录。</p>
-            <div className="copy-value">
-              <code>{connection}</code>
-              <button
-                className="ghost"
-                onClick={() =>
-                  void navigator.clipboard
-                    .writeText(connection)
-                    .then(() => toast("连接地址已复制"))
-                    .catch(() => setError("浏览器不允许复制，请手动选择地址"))
-                }
-              >
-                复制
-              </button>
-            </div>
-            <p className="small muted">
-              另一台设备请使用 Docker 主机的局域网地址。HTTPS
-              选项与地址协议保持一致。
-            </p>
-            <div className="connection-steps">
-              <span>
-                <b>1</b>添加服务器地址
-              </span>
-              <span>
-                <b>2</b>使用相同账号登录
-              </span>
-              <span>
-                <b>3</b>浏览收藏或直接搜索
-              </span>
-            </div>
+            <h3>客户端连接</h3>
+            {services.length ? (
+              <>
+                {services.map((service) => (
+                  <div className="client-service" key={service.id}>
+                    <strong>{service.name}</strong>
+                    <small>服务路径 · {service.mounts.join("、")}</small>
+                    {service.connection_hint && (
+                      <p>{service.connection_hint}</p>
+                    )}
+                  </div>
+                ))}
+                <div className="copy-value">
+                  <code>{connection}</code>
+                  <button
+                    className="ghost"
+                    onClick={() => {
+                      if (!navigator.clipboard)
+                        return setError("浏览器不允许复制，请手动选择地址");
+                      void navigator.clipboard
+                        .writeText(connection)
+                        .then(() => toast("连接地址已复制"))
+                        .catch(() =>
+                          setError("浏览器不允许复制，请手动选择地址"),
+                        );
+                    }}
+                  >
+                    复制
+                  </button>
+                </div>
+                <p className="small muted">
+                  在其他设备登录时，请使用该设备可访问的服务器地址。
+                </p>
+              </>
+            ) : (
+              <Notice>
+                暂无运行中的客户端服务。
+                {me.user.admin ? (
+                  <a className="source-plugin" href="#/settings/plugins">
+                    安装或启用客户端服务插件
+                  </a>
+                ) : (
+                  "请联系管理员。"
+                )}
+              </Notice>
+            )}
           </div>
           {me.user.admin && (
             <div className="settings-panel">
@@ -2964,7 +3024,7 @@ function SettingsPage({
                   仅下载 SQLite 快照
                 </a>
                 ，密钥需另存。恢复时请先停止服务，按 README
-                还原数据库和配套密钥，再装回自定义插件。
+                还原数据库和配套密钥，再装回所需插件。
               </p>
             </div>
           )}
@@ -3012,36 +3072,33 @@ function SettingsPage({
           </button>
         </form>
       )}
-      {importing && (
-        <Modal onClose={() => setImporting(false)} locked={busy}>
+      {tab === "plugins" && importing && (
+        <Modal onClose={closeImport} locked={busy}>
           <form
+            className="subscription-import"
             onSubmit={(e) => {
               e.preventDefault();
+              if (busy) return;
               action(async () => {
                 await api("/subscriptions", "POST", {
+                  plugin_id: importing.id,
                   name,
                   url: mode === "url" ? url : "",
                   content: mode === "text" ? content : "",
                   usage,
                 });
-                setImporting(false);
-                setName("");
-                setUrl("");
-                setContent("");
+                closeImport();
               }, "订阅导入成功");
             }}
           >
-            <span className="eyebrow">ADD YOUR SOURCE</span>
-            <h2>导入配置订阅</h2>
-            <p>
-              自动识别 JSON 和 Base58。默认使用 LunaTV，其他影视源请在 api_site
-              条目中指定 plugin 和 fields。
-            </p>
+            <h2>{importing.name} · 导入订阅</h2>
+            {importing.hint && <p>{importing.hint}</p>}
             <label>
               订阅名称
               <input
                 required
                 value={name}
+                disabled={busy}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="为这份订阅起个名字"
                 maxLength={128}
@@ -3051,6 +3108,8 @@ function SettingsPage({
               <button
                 type="button"
                 className={mode === "url" ? "active" : ""}
+                aria-pressed={mode === "url"}
+                disabled={busy}
                 onClick={() => setMode("url")}
               >
                 订阅地址
@@ -3058,6 +3117,8 @@ function SettingsPage({
               <button
                 type="button"
                 className={mode === "text" ? "active" : ""}
+                aria-pressed={mode === "text"}
+                disabled={busy}
                 onClick={() => setMode("text")}
               >
                 配置文本 / 文件
@@ -3070,33 +3131,46 @@ function SettingsPage({
                   required
                   type="url"
                   value={url}
+                  disabled={busy}
                   onChange={(e) => setUrl(e.target.value)}
-                  placeholder="https://…/config.json"
+                  placeholder="https://…"
                 />
               </label>
             ) : (
-              <label>
-                JSON 或 Base58 配置
-                <textarea
-                  required
-                  rows={8}
-                  value={content}
-                  onChange={(e) => setContent(e.target.value)}
-                  placeholder={'{"cache_time":7200,"api_site":{…}}'}
-                />
+              <>
+                <label>
+                  订阅内容
+                  <textarea
+                    required
+                    rows={8}
+                    value={content}
+                    disabled={busy}
+                    onChange={(e) => setContent(e.target.value)}
+                    placeholder="粘贴订阅文本或选择文件"
+                  />
+                </label>
                 <input
                   type="file"
-                  accept=".json,.txt"
-                  onChange={(e) => {
+                  aria-label="选择订阅文件"
+                  disabled={busy}
+                  onChange={async (e) => {
                     const f = e.target.files?.[0];
                     if (!f) return;
-                    if (f.size <= 4 * 1024 * 1024) {
-                      setError("");
-                      void f.text().then(setContent);
-                    } else setError("文件不能超过 4 MiB");
+                    setContent("");
+                    if (f.size > 4 * 1024 * 1024)
+                      return setError("文件不能超过 4 MiB");
+                    setBusy(true);
+                    setError("");
+                    try {
+                      setContent(await f.text());
+                    } catch {
+                      setError("无法读取订阅文件");
+                    } finally {
+                      setBusy(false);
+                    }
                   }}
                 />
-              </label>
+              </>
             )}
             <UsageSelector
               usage={usage}
@@ -3116,7 +3190,7 @@ function SettingsPage({
               ) : (
                 <Plus size={16} />
               )}
-              导入配置
+              确认导入
             </button>
           </form>
         </Modal>
@@ -3346,6 +3420,8 @@ function App() {
     refreshMe();
   }, [refreshMe]);
   const userId = me?.user.id;
+  const needsServices =
+    route === "/logs" || route.startsWith("/settings/connection");
   useEffect(() => {
     const path = route.split("?")[0];
     const query = new URLSearchParams(route.split("?")[1] || "").get("q");
@@ -3383,13 +3459,14 @@ function App() {
             setMe(null);
         });
     };
+    if (needsServices) sync();
     document.addEventListener("visibilitychange", sync);
     window.addEventListener("pageshow", sync);
     return () => {
       document.removeEventListener("visibilitychange", sync);
       window.removeEventListener("pageshow", sync);
     };
-  }, [userId]);
+  }, [userId, needsServices]);
   if (error)
     return (
       <main className="page">
@@ -3445,7 +3522,7 @@ function App() {
     );
   } else if (route === "/favorites" || route === "/history")
     page = <Collection kind={route.slice(1) as "favorites" | "history"} />;
-  else if (route === "/logs") page = <Logs />;
+  else if (route === "/logs") page = <Logs services={me.services ?? []} />;
   else if (path === "/settings" || path.startsWith("/settings/"))
     page = (
       <SettingsPage

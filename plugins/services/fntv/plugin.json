@@ -1,7 +1,7 @@
 {
   "id": "fntv",
   "name": "飞牛播放器服务",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "kind": "service",
   "protocol": 1,
   "description": "飞牛播放器协议适配服务",
@@ -10,6 +10,7 @@
     "linux-arm64": "bin/linux-arm64/tv-plugin-fntv"
   },
   "service": {
+    "connection_hint": "在飞牛播放器中添加服务器，填写下方地址并使用当前账号登录。HTTPS 选项与地址协议保持一致。",
     "mounts": [
       { "path": "/v" },
       { "path": "/trimcon" },

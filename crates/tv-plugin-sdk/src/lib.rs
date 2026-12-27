@@ -31,11 +31,16 @@ fn required(key: &str) -> Result<String> {
 
 #[derive(Clone)]
 pub struct PluginContext {
+    id: Arc<str>,
     host: HostClient,
     configuration: watch::Receiver<ConfigureRequest>,
 }
 
 impl PluginContext {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     pub fn host(&self) -> &HostClient {
         &self.host
     }
@@ -77,6 +82,7 @@ async fn run_plugin(version: &str, kind: PluginKind, app: Router) -> Result<()> 
     let host = HostClient::from_env()?;
     let (configure, configuration) = watch::channel(ConfigureRequest::default());
     let context = PluginContext {
+        id: Arc::from(identity.id.as_str()),
         host: host.clone(),
         configuration,
     };

@@ -1,8 +1,9 @@
-// 受控源与真实容器的 API 验收；浏览器、飞牛的画面观察另行记录。
+// 用受控源验收宿主 API，浏览器和飞牛的画面观察另行记录。
 // prepare 仅允许空数据库，避免把验收账号与片源导入已有部署。
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 
 const mode = process.argv[2] || 'prepare';
@@ -18,10 +19,11 @@ const checks = [];
 let cookie = '';
 
 async function api(path, method = 'GET', body, auth = cookie, expected = 200) {
+  const binary = Buffer.isBuffer(body);
   const r = await fetch(base + '/api' + path, {
     method,
-    headers: { 'content-type': 'application/json', 'x-tv-request': '1', ...(auth ? { cookie: auth } : {}) },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { 'content-type': binary ? 'application/octet-stream' : 'application/json', 'x-tv-request': '1', ...(auth ? { cookie: auth } : {}) },
+    body: binary ? body : JSON.stringify(body),
     signal: AbortSignal.timeout(45000),
   });
   const v = await r.json();
@@ -29,6 +31,54 @@ async function api(path, method = 'GET', body, auth = cookie, expected = 200) {
   if (path === '/login' && expected === 200) cookie = r.headers.get('set-cookie').split(';')[0];
   return v;
 }
+
+const requiredPlugins = { lunatv: 'source', fntv: 'service' };
+
+// 先检查本地包，避免因目录缺失、混入多个版本或插件已停用而初始化数据库。
+async function pluginPackages() {
+  const { plugins } = await api('/health');
+  const missing = Object.keys(requiredPlugins).filter(id => !Object.hasOwn(plugins, id));
+  for (const id of Object.keys(requiredPlugins)) {
+    if (Object.hasOwn(plugins, id)) assert.equal(plugins[id], 'ready', id + ' 插件已存在但未就绪，请先检查状态');
+  }
+  if (!missing.length) return [];
+  const dir = process.env.TV_TEST_PLUGIN_DIR;
+  assert.ok(dir?.trim(), '缺少 ' + missing.join('、') + ' 插件，请用 TV_TEST_PLUGIN_DIR 指定验收插件包目录');
+  const files = await readdir(dir, { withFileTypes: true });
+  const packages = [];
+  for (const id of missing) {
+    const matches = files.filter(file => file.isFile() && file.name.startsWith('tv-plugin-' + id + '-') && file.name.endsWith('.tar.gz'));
+    assert.equal(matches.length, 1, 'TV_TEST_PLUGIN_DIR 中应恰有一个 tv-plugin-' + id + '-*.tar.gz');
+    const bytes = await readFile(join(dir, matches[0].name));
+    const manifest = JSON.parse(execFileSync('tar', ['-xOzf', '-', 'plugin.json'], {
+      input: bytes, encoding: 'utf8', maxBuffer: 256 * 1024,
+    }));
+    assert.equal(manifest.id, id);
+    assert.equal(manifest.kind, requiredPlugins[id]);
+    assert.equal(manifest.protocol, 1);
+    if (id === 'lunatv') assert.ok(manifest.source?.subscription_hint, 'LunaTV 插件需要支持订阅导入');
+    packages.push({ id, bytes });
+  }
+  return packages;
+}
+
+async function installPlugins(packages) {
+  const plans = [];
+  for (const { id, bytes } of packages) {
+    const plan = await api('/plugins/preview', 'POST', bytes);
+    assert.equal(plan.id, id);
+    assert.equal(plan.kind, requiredPlugins[id]);
+    assert.equal(plan.installed_version, null, '验收期间插件已安装，请检查状态');
+    assert.equal(plan.sha256, createHash('sha256').update(bytes).digest('hex'));
+    plans.push(plan);
+  }
+  for (const { token } of plans) await api('/plugins/install', 'POST', { token });
+  const { plugins } = await api('/health');
+  for (const id of Object.keys(requiredPlugins)) assert.equal(plugins[id], 'ready', id + ' 插件未就绪');
+  assert.ok((await api('/subscriptions')).importers.some(p => p.id === 'lunatv'));
+  pass('影视源和客户端插件已就绪，LunaTV 已提供订阅导入');
+}
+
 async function configState(state) {
   const r = await fetch(new URL('/__config', fixture), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ state }) });
   assert.equal(r.status, 200);
@@ -50,6 +100,26 @@ async function native(path, body, token) {
   assert.equal(r.status, 200);
   const v = await r.json(); assert.equal(v.code, 0); return v.data;
 }
+
+// 多来源菜单按画质排序，当前影片对应的来源可能位于中间。
+function selectedLink(stream) {
+  const choices = stream.direct_link_qualities;
+  const index = choices.length === 1 ? 0 : stream.direct_link_quality_index;
+  assert.ok(choices[index]?.url, '播放菜单缺少选中来源');
+  return choices[index].url;
+}
+
+async function directTarget(link) {
+  const url = new URL(link);
+  if (url.pathname.startsWith('/v/native-menu/')) {
+    const result = await fetch(url, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(5000) });
+    assert.equal(result.status, 307);
+    return result.headers.get('location');
+  }
+  assert.match(url.hash, /tv-rust-play=/);
+  url.hash = '';
+  return url.href;
+}
 async function snapshot() {
   const settings = await api('/settings');
   const users = await api('/users');
@@ -69,18 +139,22 @@ async function snapshot() {
 if (mode === 'prepare') {
   const status = await api('/status');
   assert.equal(status.initialized, false, 'prepare 仅用于空的验收数据库；已有部署请使用 snapshot/check');
+  const packages = await pluginPackages();
   await api('/setup', 'POST', admin);
   await api('/login', 'POST', admin);
   assert.equal((await api('/sources')).sources.length, 0);
   pass('首次启动没有预置源');
+  await installPlugins(packages);
   await api('/users', 'POST', member);
   await configState('valid');
   const config = await (await fetch(fixture)).json();
-  const imported = await api('/subscriptions', 'POST', { name: '远程验收订阅', url: fixture });
-  await api('/subscriptions', 'POST', { name: 'JSON 验收订阅', content: JSON.stringify(config) });
-  await api('/subscriptions', 'POST', { name: 'Base58 验收订阅', content: base58(JSON.stringify(config)) });
+  const imported = await api('/subscriptions', 'POST', { plugin_id: 'lunatv', name: '远程验收订阅', url: fixture });
+  await api('/subscriptions', 'POST', { plugin_id: 'lunatv', name: 'JSON 验收订阅', content: JSON.stringify(config) });
+  await api('/subscriptions', 'POST', { plugin_id: 'lunatv', name: 'Base58 验收订阅', content: base58(JSON.stringify(config)) });
   let data = await api('/subscriptions');
   assert.equal(data.sources.length, 3);
+  assert.ok(data.subscriptions.every(s => s.plugin_id === 'lunatv'));
+  assert.ok(data.sources.every(s => s.plugin_id === 'lunatv' && s.plugin_ready));
   assert.equal(new Set(data.sources.map(s => s.id)).size, 3);
   assert.equal(new Set(data.sources.map(s => s.source_key)).size, 1);
   const primary = data.sources.find(s => s.subscription_id === imported.id);
@@ -103,9 +177,9 @@ if (mode === 'prepare') {
   pass('无效更新保留有效配置、源身份与启停选择');
 
   const failedConfig = { api_site: { failure: { name: '受控失败源', api: new URL('/failed-api', fixture).href } } };
-  await api('/subscriptions', 'POST', { name: '失败源验收订阅', content: JSON.stringify(failedConfig) });
+  await api('/subscriptions', 'POST', { plugin_id: 'lunatv', name: '失败源验收订阅', content: JSON.stringify(failedConfig) });
   const alternateConfig = { api_site: { alternate: { name: '换源验收源', api: new URL('/alternate-api', fixture).href } } };
-  await api('/subscriptions', 'POST', { name: '换源验收订阅', content: JSON.stringify(alternateConfig) });
+  await api('/subscriptions', 'POST', { plugin_id: 'lunatv', name: '换源验收订阅', content: JSON.stringify(alternateConfig) });
   const search = await api('/search?q=' + encodeURIComponent('验收'));
   assert.ok(search.sources.some(s => !s.ok));
   assert.ok(search.items.some(f => f.source_id === primary.id));
@@ -179,7 +253,7 @@ if (mode === 'prepare') {
   assert.match(rejected.error, /网页播放器/);
   pass('网页式播放地址显示解析限制与换源提示');
   await writeFile(join(out, 'test-session.json'), JSON.stringify({ base, admin, member, cookie, movie: movie.id, tv: tv.id, alternate: alternate.id }, null, 2), { mode: 0o600 });
-  await writeFile(join(out, 'api-acceptance.json'), JSON.stringify({ at: new Date().toISOString(), scope: '真实容器的受控 API 验收，不代表客户端画面验收', checks }, null, 2));
+  await writeFile(join(out, 'api-acceptance.json'), JSON.stringify({ at: new Date().toISOString(), scope: '受控源的宿主与插件 API 验收', checks }, null, 2));
 } else {
   await api('/login', 'POST', admin);
 }
@@ -188,10 +262,19 @@ if (mode === 'prepare' || mode === 'snapshot' || mode === 'backup') {
   const state = await snapshot();
   await writeFile(join(out, 'persistent-state.json'), JSON.stringify(state, null, 2));
   if (mode === 'backup') {
-    const r = await fetch(base + '/api/backup', { headers: { cookie } });
-    assert.equal(r.status, 200);
-    await writeFile(join(out, 'consistent.sqlite'), Buffer.from(await r.arrayBuffer()));
-    pass('运行中导出一致性 SQLite 备份');
+    for (const [format, type] of [['sqlite', 'application/vnd.sqlite3'], ['tar.gz', 'application/gzip']]) {
+      const r = await fetch(base + '/api/backup?format=' + format, { headers: { cookie } });
+      assert.equal(r.status, 200);
+      assert.equal(r.headers.get('content-type'), type);
+      const bytes = Buffer.from(await r.arrayBuffer());
+      if (format === 'sqlite') assert.equal(bytes.toString('ascii', 0, 16), 'SQLite format 3\0');
+      else {
+        const files = execFileSync('tar', ['-tzf', '-'], { input: bytes, encoding: 'utf8' }).trim();
+        assert.match(files, /^tv\.sqlite(\nplugin\.key)?$/);
+      }
+      await writeFile(join(out, 'consistent.' + format), bytes, { mode: 0o600 });
+    }
+    pass('运行中导出 SQLite 快照和包含配套密钥（若有）的备份归档');
   }
 } else if (mode === 'check') {
   const expected = JSON.parse(await readFile(join(out, 'persistent-state.json'), 'utf8'));
@@ -208,16 +291,15 @@ if (mode === 'prepare' || mode === 'snapshot' || mode === 'backup') {
   assert.equal(login.status, 200);
   const token = (await login.json()).data.token;
   const first = await native('/stream', { media_guid: episode.id }, token);
-  const firstLink = first.direct_link_qualities[0].url;
+  const firstLink = selectedLink(first);
+  const firstTarget = await directTarget(firstLink);
+  assert.ok(firstTarget);
   await native('/play/record', { media_guid: episode.id, item_guid: film.id, play_link: firstLink, ts: 42 }, token);
   assert.equal((await native('/play/info', { media_guid: episode.id }, token)).ts, 42);
   const second = await native('/stream', { media_guid: episode.id }, token);
-  const secondLink = second.direct_link_qualities[0].url;
+  const secondLink = selectedLink(second);
   assert.notEqual(firstLink, secondLink);
-  const target1 = new URL(firstLink), target2 = new URL(secondLink);
-  assert.match(target1.hash, /tv-rust-play=/);
-  target1.hash = ''; target2.hash = '';
-  assert.equal(target1.href, target2.href);
+  assert.equal(await directTarget(secondLink), firstTarget);
   await native('/play/record', { media_guid: episode.id, item_guid: film.id, play_link: secondLink, ts: 19 }, token);
   await native('/play/record', { media_guid: episode.id, item_guid: film.id, play_link: firstLink, ts: 90 }, token);
   assert.equal((await api('/films/' + film.id)).progress.position, 19);
@@ -226,16 +308,22 @@ if (mode === 'prepare' || mode === 'snapshot' || mode === 'backup') {
   await native('/play/record', { media_guid: episode.id, item_guid: film.id, play_link: secondLink, ts: 20 }, token);
   assert.equal((await api('/logs')).items.find(p => p.id === waiting.id).state, 'fallback');
   const transferred = await native('/stream', { media_guid: episode.id }, token);
-  const transferLink = transferred.direct_link_qualities[0].url;
-  assert.match(new URL(transferLink).pathname, /^\/media\//);
+  const transferLink = selectedLink(transferred);
+  assert.equal(transferred.playback_mode, 'proxy');
+  assert.notEqual(transferLink, secondLink);
+  const bytes = await fetch(transferLink, {
+    headers: { range: 'bytes=0-31' }, redirect: 'manual', signal: AbortSignal.timeout(10000),
+  });
+  assert.equal(bytes.status, 206);
+  assert.equal((await bytes.arrayBuffer()).byteLength, 32);
   await native('/play/record', { media_guid: episode.id, item_guid: film.id, play_link: secondLink, ts: 90 }, token);
   await native('/play/record', { media_guid: episode.id, item_guid: film.id, play_link: transferLink, ts: 19 }, token);
   assert.equal((await api('/films/' + film.id)).progress.position, 19);
   await native('/play/quit', { play_link: transferLink }, token);
   const newest = (await api('/logs')).items.find(p => p.film_id === film.id);
   assert.equal(newest.ended, true);
-  pass('真实容器的 STRM 会话身份、重复播放进度、手动转发延迟重试、旧 URL 回传拦截与退出协议');
-  await writeFile(join(out, 'native-protocol.json'), JSON.stringify({ at: new Date().toISOString(), scope: 'HTTP 协议检查，不代表原生画面验收', checks }, null, 2));
+  pass('STRM 会话身份、重复播放进度、手动转发延迟重试、旧 URL 回传拦截与退出协议');
+  await writeFile(join(out, 'native-protocol.json'), JSON.stringify({ at: new Date().toISOString(), scope: '客户端服务 HTTP 协议验收', checks }, null, 2));
 } else {
   throw new Error(`未知模式：${mode}`);
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // 读取两个原生架构的构建产物，生成独立插件包及对应版本的安装索引。
 // node scripts/package-plugins.mjs --check
+// node scripts/package-plugins.mjs --local target/debug <本机安装包输出目录>
 // node scripts/package-plugins.mjs <含 linux-amd64 和 linux-arm64 的目录> <输出目录> <Release 下载前缀>
 import { strict as assert } from 'node:assert';
 import { execFileSync } from 'node:child_process';
@@ -15,6 +16,7 @@ import { gzipSync } from 'node:zlib';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const targets = { 'linux-amd64': 62, 'linux-arm64': 183 };
+const machTargets = { 'macos-amd64': 0x01000007, 'macos-arm64': 0x0100000c };
 const json = (file) => JSON.parse(readFileSync(join(root, file), 'utf8'));
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
@@ -35,6 +37,7 @@ function manifests() {
     assert.equal(protocol, 1);
     assert.match(version, /^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$/);
     assert.deepEqual(summary, { id, kind, name, description, versions: [] });
+    assert.deepEqual(Object.keys(entry).sort(), Object.keys(targets));
     for (const target of Object.keys(targets)) {
       assert.equal(entry[target], 'bin/' + target + '/tv-plugin-' + id);
     }
@@ -55,7 +58,7 @@ function checkVersions(plugins) {
   }
 }
 
-function packagePlugin(plugin, binaries) {
+function packagePlugin(plugin, binaryPath) {
   const work = mkdtempSync(join(tmpdir(), 'tv-package-'));
   const files = [];
   function stage(file, bytes, mode) {
@@ -68,12 +71,14 @@ function packagePlugin(plugin, binaries) {
   try {
     stage('plugin.json', JSON.stringify(plugin, null, 2) + '\n', 0o644);
     stage('LICENSE', readFileSync(join(root, 'LICENSE')), 0o644);
-    for (const [target, machine] of Object.entries(targets)) {
-      const file = join(binaries, target, 'tv-plugin-' + plugin.id);
+    for (const [target, entry] of Object.entries(plugin.entry)) {
+      const file = binaryPath(target);
       const bytes = readFileSync(file);
-      assert(bytes.toString('hex', 0, 6) === '7f454c460201' && bytes.readUInt16LE(18) === machine,
-        '插件二进制架构不匹配 ' + file);
-      stage(plugin.entry[target], bytes, 0o755);
+      const matches = bytes.length >= 20 && (target in machTargets
+        ? bytes.readUInt32LE(0) === 0xfeedfacf && bytes.readUInt32LE(4) === machTargets[target]
+        : bytes.toString('hex', 0, 6) === '7f454c460201' && bytes.readUInt16LE(18) === targets[target]);
+      assert(matches, '插件二进制架构不匹配 ' + file);
+      stage(entry, bytes, 0o755);
     }
     // 只归档清单、许可证及明确列出的程序，避免附加 PAX、扩展属性和工作目录。
     const owner = process.platform === 'darwin' ? ['--uid', '0', '--gid', '0'] : ['--owner=0', '--group=0'];
@@ -87,6 +92,22 @@ function packagePlugin(plugin, binaries) {
   }
 }
 
+function packageLocal(plugins, binaries, output) {
+  const platform = process.platform === 'darwin' ? 'macos' : process.platform;
+  const arch = process.arch === 'x64' ? 'amd64' : process.arch;
+  const target = platform + '-' + arch;
+  assert(target in targets || target in machTargets, '不支持本机架构 ' + target);
+  mkdirSync(output, { recursive: true });
+  for (const plugin of plugins) {
+    const name = 'tv-plugin-' + plugin.id;
+    const entry = { [target]: 'bin/' + target + '/' + name };
+    const archive = packagePlugin({ ...plugin, entry }, () => join(binaries, name));
+    const file = join(output, [name, plugin.version, target].join('-') + '.tar.gz');
+    writeFileSync(file, archive);
+    console.log(file);
+  }
+}
+
 function publishIndex(plugins, binaries, output, prefix) {
   const base = new URL(prefix.endsWith('/') ? prefix : prefix + '/');
   assert(['https:', 'http:'].includes(base.protocol) && !base.username && !base.password && !base.hash && !base.search,
@@ -96,7 +117,7 @@ function publishIndex(plugins, binaries, output, prefix) {
   const sums = [];
   for (const plugin of plugins) {
     const { id, kind, name, description, version, protocol } = plugin;
-    const archive = packagePlugin(plugin, binaries);
+    const archive = packagePlugin(plugin, (target) => join(binaries, target, 'tv-plugin-' + id));
     const file = 'tv-plugin-' + id + '-' + version + '.tar.gz';
     writeFileSync(join(output, file), archive);
     const entry = { version, protocol, url: new URL(file, base).href, size: archive.length, sha256: sha256(archive) };
@@ -112,8 +133,10 @@ function publishIndex(plugins, binaries, output, prefix) {
 const args = process.argv.slice(2);
 if (args.length === 1 && args[0] === '--check') {
   checkVersions(manifests());
+} else if (args.length === 3 && args[0] === '--local') {
+  packageLocal(manifests(), resolve(args[1]), resolve(args[2]));
 } else if (args.length === 3) {
   publishIndex(manifests(), resolve(args[0]), resolve(args[1]), args[2]);
 } else {
-  throw new Error('请传入 --check，或依次传入两种架构的程序目录、输出目录与 Release 下载前缀');
+  throw new Error('请传入 --check、--local <本机程序目录> <输出目录> 或 <双架构程序目录> <输出目录> <Release 下载前缀>');
 }

@@ -14,10 +14,20 @@
 .plugin-heading h2 {
   gap: 4px;
 }
-.plugin-row .subscription-main,
+.subscription-main,
+.subscription-import,
 .plugin-form,
 .source-row small {
   overflow-wrap: anywhere;
+}
+.plugin-actions .outline {
+  padding: 10px 14px;
+}
+.subscription-import h2 {
+  padding-right: 20px;
+}
+.subscription-import > p {
+  white-space: pre-line;
 }
 .plugin-row small {
   color: #97a4b4;
@@ -64,9 +74,6 @@
 .plugin-help {
   margin-top: 20px;
   font-size: 13px;
-}
-.plugin-help code {
-  color: #c8ced7;
 }
 .plugin-form .segmented {
   display: flex;
@@ -152,7 +159,8 @@
     padding-top: 5px;
     gap: 5px;
   }
-  .plugin-actions .ghost {
+  .plugin-actions .ghost,
+  .plugin-actions .outline {
     padding: 8px;
     font-size: 12px;
   }

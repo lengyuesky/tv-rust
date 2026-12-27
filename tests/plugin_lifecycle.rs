@@ -1,4 +1,5 @@
 //! 通过正常 HTTP 入口和独立插件进程验证启停、权限、会话与订阅的持久性。
+mod support;
 
 use std::sync::{
     Arc,
@@ -69,10 +70,96 @@ async fn change(app: &App, admin: &str, action: &str) {
 }
 
 async fn initialized(dir: &tempfile::TempDir) -> anyhow::Result<(App, String)> {
+    support::install_plugin(dir.path(), "sources", "lunatv")?;
+    support::install_plugin(dir.path(), "services", "fntv")?;
     let app = App::new(dir.path().into(), true, String::new()).await?;
     auth::setup(&app, &json!({"username":"admin", "password":"admin-test"})).await?;
     let (admin, _) = auth::login(&app, "admin", "admin-test", false).await?;
     Ok((app, admin))
+}
+
+#[tokio::test]
+async fn v7_subscriptions_keep_their_sources_and_permissions_after_migration() -> anyhow::Result<()>
+{
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+
+    let dir = tempfile::tempdir()?;
+    let options = SqliteConnectOptions::new()
+        .filename(dir.path().join("tv.sqlite"))
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let mut db = SqliteConnection::connect_with(&options).await?;
+    for migration in [
+        include_str!("../migrations/0001.sql"),
+        include_str!("../migrations/0002.sql"),
+        include_str!("../migrations/0003.sql"),
+        include_str!("../migrations/0004.sql"),
+        include_str!("../migrations/0005.sql"),
+        include_str!("../migrations/0006.sql"),
+        include_str!("../migrations/0007.sql"),
+    ] {
+        sqlx::raw_sql(migration).execute(&mut db).await?;
+    }
+    sqlx::raw_sql(
+        "PRAGMA user_version=7;
+         INSERT INTO users(id,username,verifier,created_at) VALUES
+            ('member','成员','unused',1), ('other','其他成员','unused',1);
+         INSERT INTO subscriptions(id,name,url,config,updated_at,checked_at,all_users) VALUES
+            ('current','当前单源','','{}',1,1,1),
+            ('mixed','混合订阅','http://127.0.0.1/config','{}',1,1,0),
+            ('past','已无来源','','{}',1,1,1),
+            ('empty','空订阅','','{}',1,1,1);
+         INSERT INTO subscription_users VALUES('mixed','member');
+         INSERT INTO sources(id,subscription_id,source_key,name,api,plugin_id,present) VALUES
+            ('new','current','a','当前源','','custom',1),
+            ('old','current','b','历史源','','lunatv',0),
+            ('one','mixed','a','来源甲','','lunatv',1),
+            ('two','mixed','b','来源乙','','custom',1),
+            ('gone','past','a','历史源','','custom',0);",
+    )
+    .execute(&mut db)
+    .await?;
+    type SourceRow = (String, String, String, String, bool);
+    let sources = "SELECT id,subscription_id,source_key,plugin_id,present FROM sources ORDER BY id";
+    let original = sqlx::query_as::<_, SourceRow>(sources)
+        .fetch_all(&mut db)
+        .await?;
+    db.close().await?;
+
+    let app = App::new(dir.path().into(), false, String::new()).await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&app.db)
+        .await?;
+    assert_eq!(version, 8);
+    let owners: std::collections::BTreeMap<String, String> =
+        sqlx::query_as::<_, (String, String)>("SELECT id,plugin_id FROM subscriptions")
+            .fetch_all(&app.db)
+            .await?
+            .into_iter()
+            .collect();
+    assert_eq!(owners["current"], "custom");
+    assert_eq!(owners["mixed"], "");
+    assert_eq!(owners["past"], "custom");
+    assert_eq!(owners["empty"], "lunatv");
+
+    let refresh = catalog::refresh(&app, "mixed").await.unwrap_err();
+    assert!(refresh.1.contains("分开导入"));
+    let replacement = json!({
+        "id":"mixed", "plugin_id":"lunatv", "name":"覆盖",
+        "content":json!({"api_site":{}}).to_string(), "usage":{"mode":"all"}
+    });
+    let update = catalog::import(&app, &replacement).await.unwrap_err();
+    assert_eq!(update.0, 400);
+    let retained = sqlx::query_as::<_, SourceRow>(sources)
+        .fetch_all(&app.db)
+        .await?;
+    assert_eq!(retained, original);
+    for source in ["one", "two"] {
+        assert!(tv_rust::access::source_allowed(&app, "member", source).await?);
+        assert!(!tv_rust::access::source_allowed(&app, "other", source).await?);
+    }
+    app.plugins.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -179,7 +266,7 @@ async fn issued_menu_requires_its_service_and_accepts_legacy_choices() -> anyhow
         "POST",
         "/api/subscriptions",
         &admin,
-        json!({"name":"演示订阅","content":config.to_string()}),
+        json!({"name":"演示订阅","plugin_id":"lunatv","content":config.to_string()}),
         200,
     )
     .await;
@@ -316,7 +403,7 @@ async fn native_menu_resolves_dynamic_hls_and_keeps_other_lines_when_one_fails()
     let config = json!({"api_site":{"demo":{"name":"演示源","api":api}}});
     catalog::import(
         &app,
-        &json!({"name":"演示订阅","content":config.to_string()}),
+        &json!({"name":"演示订阅","plugin_id":"lunatv","content":config.to_string()}),
     )
     .await?;
     let source = catalog::sources(&app).await?.remove(0);
@@ -388,7 +475,7 @@ async fn source_switch_invalidates_cached_search_and_preserves_subscription_iden
         "POST",
         "/api/subscriptions",
         &admin,
-        json!({"name":"演示订阅","content":config.to_string()}),
+        json!({"name":"演示订阅","plugin_id":"lunatv","content":config.to_string()}),
         200,
     )
     .await;

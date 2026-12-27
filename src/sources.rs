@@ -28,73 +28,115 @@ pub(crate) async fn mark_ready(app: &App, sources: &mut [Source]) {
     }
 }
 
-pub fn plugin_id(config: &Value) -> Result<&str> {
-    let id = match config.get("plugin") {
-        None => "lunatv",
-        Some(Value::String(id)) if tv_plugin_proto::valid_id(id) => id,
-        _ => return Err(Error::bad("视频源插件 ID 无效")),
-    };
-    Ok(id)
+/// 只有运行中且声明了导入能力的源插件能收到订阅文本。
+pub(crate) struct Importer {
+    pub endpoint: Endpoint,
+    pub spec: tv_plugin_proto::SourceManifest,
 }
 
-// api、detail 继续使用原列。扩展字段仅按插件声明下发，并从订阅快照中过滤密钥。
-pub async fn prepare_fields(
-    app: &App,
-    id: &str,
-    plugin: &str,
-    raw: &mut Value,
-) -> Result<(String, bool)> {
-    let manifest = app
-        .plugins
-        .manifest(plugin)
-        .await
-        .and_then(|m| m.source)
-        .ok_or_else(|| Error::bad(format!("找不到影视源插件 {plugin}")))?;
-    let mut input = raw.get("fields").cloned().unwrap_or_else(|| json!({}));
-    let values = input
-        .as_object_mut()
-        .ok_or_else(|| Error::bad("视频源 fields 必须是对象"))?;
-    if values
-        .keys()
-        .any(|key| !manifest.fields.iter().any(|field| &field.key == key))
-    {
-        return Err(Error::bad("视频源 fields 包含插件未声明的字段"));
-    }
-    for key in ["api", "detail"] {
-        if !text(raw, key).is_empty() {
-            values.insert(key.into(), raw[key].clone());
+pub(crate) struct StoredFields {
+    pub api: String,
+    pub detail: String,
+    pub encoded: String,
+}
+
+impl Importer {
+    pub async fn get(app: &App, id: &str) -> Result<Self> {
+        if !tv_plugin_proto::valid_id(id) {
+            return Err(Error::bad("请选择提供订阅导入的影视源插件"));
         }
+        let endpoint = app
+            .plugins
+            .endpoint(id)
+            .await
+            .ok_or_else(|| Error::unavailable(format!("请先安装并启用影视源插件 {id}")))?;
+        let spec = app
+            .plugins
+            .manifest(id)
+            .await
+            .and_then(|m| m.source)
+            .filter(|source| source.subscription_hint.is_some())
+            .ok_or_else(|| Error::bad("该插件不支持订阅导入"))?;
+        Ok(Self { endpoint, spec })
     }
-    let mut fields = plugin_config::fields(&manifest.fields, &input)
-        .map_err(|error| Error::bad(error.to_string()))?;
-    for field in &manifest.fields {
-        if field.field_type == "secret" {
-            if let Some(map) = raw.get_mut("fields").and_then(Value::as_object_mut) {
-                map.remove(&field.key);
+
+    pub async fn parse(&self, content: String) -> Result<ImportResponse> {
+        if content.len() > 4 * 1024 * 1024 {
+            return Err(Error::bad("订阅超过 4 MiB"));
+        }
+        let parsed: ImportResponse = rpc(
+            &self.endpoint,
+            "/v1/source/subscriptions/parse",
+            &ImportRequest { content },
+        )
+        .await?;
+        if parsed.sources.len() > 1000 {
+            return Err(Error::bad("一份订阅最多支持 1000 个源"));
+        }
+        let mut keys = std::collections::HashSet::new();
+        for source in &parsed.sources {
+            if source.key.trim().is_empty()
+                || source.key.len() > 512
+                || source.name.trim().is_empty()
+                || !keys.insert(&source.key)
+            {
+                return Err(Error::bad("插件返回的源 ID 重复或源 ID、名称无效"));
             }
-            if raw.get(&field.key).is_some() {
-                return Err(Error::bad("私密字段请通过 fields 提供"));
+        }
+        Ok(parsed)
+    }
+
+    pub async fn prepare_fields(&self, app: &App, id: &str, input: &Value) -> Result<StoredFields> {
+        let spec = &self.spec.fields;
+        let values = input
+            .as_object()
+            .ok_or_else(|| Error::bad("视频源 fields 必须是对象"))?;
+        if values
+            .keys()
+            .any(|key| !spec.iter().any(|field| &field.key == key))
+        {
+            return Err(Error::bad("视频源 fields 包含插件未声明的字段"));
+        }
+        let mut fields =
+            plugin_config::fields(spec, input).map_err(|error| Error::bad(error.to_string()))?;
+        // 旧数据库的两个公开字符串有独立列。其他类型和私密值都走通用配置存储。
+        let mut take_column = |key: &str| {
+            if spec
+                .iter()
+                .any(|field| field.key == key && field.field_type == "string")
+                && let Some(Value::String(value)) = fields.as_object_mut()?.remove(key)
+            {
+                return Some(value);
             }
-        } else if matches!(field.key.as_str(), "api" | "detail") && raw.get(&field.key).is_some() {
-            fields.as_object_mut().unwrap().remove(&field.key);
-        }
+            None
+        };
+        let api = take_column("api").unwrap_or_default();
+        let detail = take_column("detail").unwrap_or_default();
+        let encoded = self.encode_fields(app, id, &fields).await?;
+        Ok(StoredFields {
+            api,
+            detail,
+            encoded,
+        })
     }
-    let single = manifest.instances == "single";
-    // 即使插件因清单冲突未启动，定时刷新也不能把已加密的实例字段写回明文。
-    let saved: Option<String> = sqlx::query_scalar(
-        "SELECT plugin_fields FROM sources WHERE id=? AND plugin_id=? AND plugin_fields LIKE 'v1:%'",
-    ).bind(id).bind(plugin).fetch_optional(&app.db).await?;
-    if let Some(saved) = saved {
-        let old = plugin_config::decode(&app.data_dir, id, &saved, &manifest.fields)
-            .map_err(|error| Error::bad(error.to_string()))?;
-        if old == fields {
-            return Ok((saved, single));
+
+    async fn encode_fields(&self, app: &App, id: &str, fields: &Value) -> Result<String> {
+        let spec = &self.spec.fields;
+        let saved: Option<String> = sqlx::query_scalar(
+            "SELECT plugin_fields FROM sources WHERE id=? AND plugin_id=? AND plugin_fields LIKE 'v1:%'",
+        ).bind(id).bind(&self.endpoint.id).fetch_optional(&app.db).await?;
+        if let Some(saved) = saved {
+            // 配置不变时复用原密文，避免随机 nonce 使播放缓存失效。
+            let old = plugin_config::decode(&app.data_dir, id, &saved, spec)
+                .map_err(|error| Error::bad(error.to_string()))?;
+            if old == *fields {
+                return Ok(saved);
+            }
         }
+        plugin_config::encode(app, id, spec, fields)
+            .await
+            .map_err(|_| Error::bad("保存影视源实例配置失败，请检查 plugin.key"))
     }
-    let encoded = plugin_config::encode(app, id, &manifest.fields, &fields)
-        .await
-        .map_err(|_| Error::bad("保存影视源实例配置失败，请检查 plugin.key"))?;
-    Ok((encoded, single))
 }
 
 impl Source {

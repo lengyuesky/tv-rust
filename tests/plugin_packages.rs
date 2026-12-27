@@ -1,5 +1,15 @@
-//! 使用真实 LunaTV 程序验证插件包切换，下载测试只访问本地夹具。
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+//! 使用真实插件程序验证插件包切换，下载测试只访问本地夹具。
+mod support;
+
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use axum::{
     Json, Router,
@@ -20,6 +30,11 @@ use tv_rust::{
 
 const ID: &str = "test-source";
 const PREVIEW: &str = "/api/plugins/preview";
+const SUBSCRIPTIONS: &str = "/api/subscriptions";
+
+fn source_program() -> std::io::Result<Vec<u8>> {
+    fs::read(Path::new(env!("CARGO_BIN_EXE_tv-rust")).with_file_name("tv-plugin-lunatv"))
+}
 
 fn manifest() -> Value {
     let mut data: Value =
@@ -106,10 +121,16 @@ async fn installed(app: &App, admin: &str) -> Option<Value> {
         .cloned()
 }
 
+async fn subscriptions(app: &App, admin: &str) -> Value {
+    request(app, admin, "GET", SUBSCRIPTIONS, Json(json!({})), 200).await
+}
+
 #[tokio::test]
 async fn failed_upgrade_preserves_process_and_rollback_target() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let (app, admin) = initialized(dir.path()).await?;
+    assert!(app.plugins.statuses().await.is_empty());
+    assert_eq!(subscriptions(&app, &admin).await["importers"], json!([]));
     let (other_session, _) = auth::login(&app, "admin", "admin-test", false).await?;
     let root = dir.path().join("plugins");
     let current = root.join("sources").join(ID);
@@ -118,9 +139,12 @@ async fn failed_upgrade_preserves_process_and_rollback_target() -> anyhow::Resul
         let file = fs::File::open(path.join("plugin.json"))?;
         Ok(serde_json::from_reader(file)?)
     };
-    let program =
-        fs::read(Path::new(env!("CARGO_BIN_EXE_tv-rust")).with_file_name("tv-plugin-lunatv"))?;
-    let original = manifest();
+    let program = source_program()?;
+    let mut original = manifest();
+    original["source"]
+        .as_object_mut()
+        .unwrap()
+        .remove("subscription_hint");
     let package = archive(&original, &program, false)?;
     let size = package.len();
     let plan = request(&app, &admin, "POST", PREVIEW, package, 200).await;
@@ -135,6 +159,11 @@ async fn failed_upgrade_preserves_process_and_rollback_target() -> anyhow::Resul
     let first = installed(&app, &admin).await.unwrap();
     assert_eq!(first["status"], "ready");
     assert_eq!(first["rollback"], false);
+    // 老清单仍可运行，只有声明导入能力后宿主才能调用解析端点。
+    assert_eq!(subscriptions(&app, &admin).await["importers"], json!([]));
+    let content = json!({"api_site":{}}).to_string();
+    let body = Json(json!({"plugin_id":ID, "name":"测试", "content":content}));
+    request(&app, &admin, "POST", SUBSCRIPTIONS, body, 400).await;
     for file in ["bin/source", "bin/other"] {
         let mode = fs::metadata(current.join(file))?.permissions().mode();
         assert_eq!(mode & 0o777, 0o700, "{file}");
@@ -144,8 +173,8 @@ async fn failed_upgrade_preserves_process_and_rollback_target() -> anyhow::Resul
         .mode();
     assert_eq!(mode & 0o111, 0);
 
-    // 同一个测试程序的握手版本固定，用清单名称区分两次成功安装。
-    let mut updated = original.clone();
+    // 同一个测试程序的握手版本固定，升级后的清单新增订阅导入能力。
+    let mut updated = manifest();
     updated["name"] = json!("新版影视源");
     let package = archive(&updated, &program, false)?;
     let plan = request(&app, &admin, "POST", PREVIEW, package, 200).await;
@@ -155,6 +184,15 @@ async fn failed_upgrade_preserves_process_and_rollback_target() -> anyhow::Resul
     assert_ne!(active["generation"], first["generation"]);
     assert_eq!(active["name"], updated["name"]);
     assert_eq!(active["rollback"], true);
+    let available = subscriptions(&app, &admin).await;
+    assert_eq!(
+        available["importers"],
+        json!([{
+            "id":ID,
+            "name":updated["name"],
+            "hint":updated["source"]["subscription_hint"]
+        }])
+    );
     let endpoint = app.plugins.endpoint(ID).await.unwrap();
 
     let mut incompatible = updated.clone();
@@ -181,10 +219,93 @@ async fn failed_upgrade_preserves_process_and_rollback_target() -> anyhow::Resul
     let restored = installed(&app, &admin).await.unwrap();
     assert_eq!(restored["status"], "ready");
     assert_eq!(restored["name"], original["name"]);
+    assert_eq!(subscriptions(&app, &admin).await["importers"], json!([]));
     assert_eq!(on_disk(&current)?, original);
     request(&app, &admin, "DELETE", &path, Json(json!({})), 200).await;
     assert!(installed(&app, &admin).await.is_none());
     assert!(!current.exists() && !backup.exists());
+    app.plugins.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_selected_ready_source_can_import_and_refresh_its_subscription()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    support::install_plugin(dir.path(), "services", "fntv")?;
+    support::install_plugin(dir.path(), "sources", "lunatv")?;
+    let (app, admin) = initialized(dir.path()).await?;
+    assert!(app.plugins.endpoint("fntv").await.is_some());
+    assert!(app.plugins.endpoint("lunatv").await.is_some());
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let mock = Router::new().route(
+        "/config",
+        get(move || async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            Json(json!({"api_site":{"demo":{"name":"示例", "api":"https://example.com/api"}}}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/config", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await });
+
+    // 即使已有唯一可用的源插件，缺失或错误的选择也不能让宿主下载配置。
+    let mut body = json!({"name":"演示订阅", "url":url});
+    request(&app, &admin, "POST", SUBSCRIPTIONS, Json(&body), 400).await;
+    body["plugin_id"] = json!("fntv");
+    request(&app, &admin, "POST", SUBSCRIPTIONS, Json(&body), 400).await;
+    body["plugin_id"] = json!(ID);
+    request(&app, &admin, "POST", SUBSCRIPTIONS, Json(&body), 503).await;
+    let empty = subscriptions(&app, &admin).await;
+    assert_eq!(empty["subscriptions"], json!([]));
+    assert_eq!(empty["sources"], json!([]));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let package = archive(&manifest(), &source_program()?, false)?;
+    let plan = request(&app, &admin, "POST", PREVIEW, package.clone(), 200).await;
+    install(&app, &admin, &plan, 200).await;
+    let result = request(&app, &admin, "POST", SUBSCRIPTIONS, Json(&body), 200).await;
+    let refresh = format!(
+        "/api/subscriptions/{}/refresh",
+        result["id"].as_str().unwrap()
+    );
+    let imported = subscriptions(&app, &admin).await;
+    assert_eq!(imported["subscriptions"][0]["plugin_id"], ID);
+    assert_eq!(imported["sources"][0]["plugin_id"], ID);
+    assert_eq!(imported["sources"][0]["plugin_ready"], true);
+
+    let mut replacement = body.clone();
+    replacement["plugin_id"] = json!("lunatv");
+    replacement["id"] = result["id"].clone();
+    request(&app, &admin, "POST", SUBSCRIPTIONS, Json(replacement), 400).await;
+    let path = format!("/api/plugins/{ID}");
+    let disable = format!("{path}/disable");
+    request(&app, &admin, "POST", &disable, Json(json!({})), 200).await;
+    request(&app, &admin, "POST", SUBSCRIPTIONS, Json(&body), 503).await;
+    request(&app, &admin, "POST", &refresh, Json(json!({})), 503).await;
+    let enable = format!("{path}/enable");
+    request(&app, &admin, "POST", &enable, Json(json!({})), 200).await;
+    request(&app, &admin, "DELETE", &path, Json(json!({})), 200).await;
+    request(&app, &admin, "POST", SUBSCRIPTIONS, Json(&body), 503).await;
+    request(&app, &admin, "POST", &refresh, Json(json!({})), 503).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let offline = subscriptions(&app, &admin).await;
+    assert_eq!(offline["subscriptions"].as_array().unwrap().len(), 1);
+    assert_eq!(offline["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(offline["sources"][0]["plugin_ready"], false);
+    assert_eq!(offline["importers"].as_array().unwrap().len(), 1);
+    assert_eq!(offline["importers"][0]["id"], "lunatv");
+
+    let plan = request(&app, &admin, "POST", PREVIEW, package, 200).await;
+    install(&app, &admin, &plan, 200).await;
+    request(&app, &admin, "POST", &refresh, Json(json!({})), 200).await;
+    let restored = subscriptions(&app, &admin).await;
+    assert_eq!(restored["subscriptions"][0]["id"], result["id"]);
+    assert_eq!(restored["sources"], imported["sources"]);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    server.abort();
     app.plugins.shutdown().await;
     Ok(())
 }
@@ -200,37 +321,46 @@ async fn upgrades_and_restarts_cannot_publish_saved_secrets() -> anyhow::Result<
     ]);
     let mut private = original.clone();
     private["settings"][0]["type"] = json!("secret");
-    private["source"]["fields"] = json!([{"key":"key","type":"secret","label":"密钥"}]);
+    private["source"]["fields"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"key":"key","type":"secret","label":"密钥"}));
+    let program = source_program()?;
     // 首次缺少必填设置，插件保持停用。安装、回滚也必须检查这一状态。
     for spec in [&original, &private] {
-        let package = archive(spec, b"fixture", false)?;
+        let package = archive(spec, &program, false)?;
         let plan = request(&app, &admin, "POST", PREVIEW, package, 200).await;
         install(&app, &admin, &plan, 200).await;
     }
     let settings = format!("/api/plugins/{ID}/settings");
     let patch = Json(json!({"settings":{"token":"plugin-secret", "name":"display"}}));
     request(&app, &admin, "PATCH", &settings, patch, 200).await;
+    let enable = format!("/api/plugins/{ID}/enable");
+    request(&app, &admin, "POST", &enable, Json(json!({})), 200).await;
     let active = installed(&app, &admin).await.unwrap();
+    assert_eq!(active["status"], "ready");
     assert_eq!(active["settings"], json!({"token":true,"name":"display"}));
     let rollback = format!("/api/plugins/{ID}/rollback");
     request(&app, &admin, "POST", &rollback, Json(json!({})), 400).await;
 
-    let site = json!({"name":"示例", "plugin":ID, "fields":{"key":"instance-secret"}});
-    let mut body = json!({"name":"测试", "content":json!({"api_site":{"demo":site}}).to_string()});
-    let path = "/api/subscriptions";
-    let result = request(&app, &admin, "POST", path, Json(&body), 200).await;
+    let site = json!({
+        "name":"示例",
+        "plugin":ID,
+        "api":"https://example.com/api",
+        "fields":{"key":"instance-secret"}
+    });
+    let content = json!({"api_site":{"demo":site}}).to_string();
+    let mut body = json!({"plugin_id":ID, "name":"测试", "content":content});
+    let result = request(&app, &admin, "POST", SUBSCRIPTIONS, Json(&body), 200).await;
     body["id"] = result["id"].clone();
     let mut conflict = private.clone();
-    conflict["source"]["fields"][0]["type"] = json!("string");
-    let package = archive(&conflict, b"fixture", false)?;
+    let fields = conflict["source"]["fields"].as_array_mut().unwrap();
+    fields.last_mut().unwrap()["type"] = json!("string");
+    let package = archive(&conflict, &program, false)?;
     let plan = request(&app, &admin, "POST", PREVIEW, package, 200).await;
     let rejected = install(&app, &admin, &plan, 400).await;
     assert!(rejected["error"].as_str().unwrap().contains("私密字段"));
     app.plugins.shutdown().await;
-    sqlx::query("UPDATE plugins SET enabled=1 WHERE id=?")
-        .bind(ID)
-        .execute(&app.db)
-        .await?;
     app.db.close().await;
     drop(app);
 
@@ -249,7 +379,7 @@ async fn upgrades_and_restarts_cannot_publish_saved_secrets() -> anyhow::Result<
     assert!(!failed.to_string().contains("plugin-secret"));
     let patch = Json(json!({"settings":{"name":"other"}}));
     request(&app, &admin, "PATCH", &settings, patch, 400).await;
-    request(&app, &admin, "POST", path, Json(body), 400).await;
+    request(&app, &admin, "POST", SUBSCRIPTIONS, Json(body), 503).await;
     let (saved, fields, config): (String, String, String) = sqlx::query_as(
         "SELECT p.settings,s.plugin_fields,sub.config FROM sources s JOIN plugins p ON p.id=s.plugin_id \
          JOIN subscriptions sub ON sub.id=s.subscription_id WHERE p.id=?",

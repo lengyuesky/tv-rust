@@ -474,16 +474,10 @@ pub async fn source_quality(
         "line_name":best.map(|item|text(item,"line_name")).unwrap_or_default(),
         "lines":measured}))
 }
-#[derive(Deserialize)]
-struct Config {
-    #[serde(default)]
-    cache_time: Option<i64>,
-    api_site: BTreeMap<String, Value>,
-}
-
 #[derive(sqlx::FromRow)]
 struct Subscription {
     id: String,
+    plugin_id: String,
     name: String,
     url: String,
     interval_seconds: i64,
@@ -493,75 +487,42 @@ struct Subscription {
     all_users: bool,
 }
 
-pub fn decode(input: &str) -> Result<Value> {
-    if input.len() > 4 * 1024 * 1024 {
-        return Err(Error::bad("配置超过 4 MiB"));
-    }
-    let s = input.trim().trim_start_matches('\u{feff}');
-    let data = if s.starts_with('{') {
-        s.as_bytes().to_vec()
-    } else {
-        bs58::decode(s)
-            .into_vec()
-            .map_err(|_| Error::bad("配置不是有效 JSON 或 Base58"))?
-    };
-    let v: Value = serde_json::from_slice(&data).map_err(|_| Error::bad("配置不是有效 JSON"))?;
-    let config: Config = serde_json::from_value(v.clone())
-        .map_err(|_| Error::bad("配置需要 api_site 对象，cache_time 应为秒数"))?;
-    if config.api_site.len() > 1000 {
-        return Err(Error::bad("一份订阅最多支持 1000 个源"));
-    }
-    for (key, source) in &config.api_site {
-        if key.is_empty() || key.len() > 512 || text(source, "name").is_empty() {
-            return Err(Error::bad("源 ID 或名称无效"));
-        }
-        let plugin = connectors::plugin_id(source)?;
-        if plugin == "lunatv" || source.get("api").is_some() {
-            net::valid_url(&text(source, "api"))?;
-        }
-        let detail = text(source, "detail");
-        if !detail.is_empty() {
-            net::valid_url(&detail)?;
-        }
-    }
-    Ok(v)
-}
 async fn download_config(app: &App, url: &str) -> Result<String> {
-    let r = net::request(app, Method::GET, url, &HeaderMap::new()).await?;
-    if !r.status().is_success() {
-        return Err(Error::bad(format!("订阅返回 HTTP {}", r.status().as_u16())));
-    }
-    String::from_utf8(net::bytes(r, 4 * 1024 * 1024, false).await?)
-        .map_err(|_| Error::bad("订阅不是 UTF-8 文本"))
+    tokio::time::timeout(net::JSON_TIMEOUT, async {
+        let r = net::request(app, Method::GET, url, &HeaderMap::new()).await?;
+        if !r.status().is_success() {
+            return Err(Error::bad(format!("订阅返回 HTTP {}", r.status().as_u16())));
+        }
+        String::from_utf8(net::bytes(r, 4 * 1024 * 1024, false).await?)
+            .map_err(|_| Error::bad("订阅不是 UTF-8 文本"))
+    })
+    .await
+    .map_err(|_| Error::bad("订阅下载超时"))?
 }
 async fn apply_config(
     app: &App,
     id: &str,
     name: &str,
     url: &str,
-    config: &Value,
+    importer: &connectors::Importer,
+    content: String,
     usage: Option<&access::Usage>,
 ) -> Result<()> {
-    let parsed: Config =
-        serde_json::from_value(config.clone()).map_err(|_| Error::bad("配置无效"))?;
-    let ttl = parsed
-        .cache_time
-        .filter(|n| *n > 0)
-        .unwrap_or(7200)
-        .clamp(300, 7 * 86400);
-    let mut snapshot = config.clone();
-    let mut instances = Vec::with_capacity(parsed.api_site.len());
-    let mut single = HashSet::new();
-    for (key, v) in parsed.api_site {
-        let source_id = guid(&["source", id, &key]);
-        let plugin = connectors::plugin_id(&v)?.to_owned();
-        let (fields, unique) =
-            connectors::prepare_fields(app, &source_id, &plugin, &mut snapshot["api_site"][&key])
-                .await?;
-        if unique {
-            single.insert(plugin.clone());
-        }
-        instances.push((source_id, key, plugin, fields, v));
+    let content = if url.is_empty() {
+        content
+    } else {
+        download_config(app, url).await?
+    };
+    let parsed = importer.parse(content).await?;
+    let plugin = &importer.endpoint.id;
+    let ttl = parsed.interval_seconds.clamp(300, 7 * 86400);
+    let mut instances = Vec::with_capacity(parsed.sources.len());
+    for source in parsed.sources {
+        let source_id = guid(&["source", id, &source.key]);
+        let fields = importer
+            .prepare_fields(app, &source_id, &source.fields)
+            .await?;
+        instances.push((source_id, source, fields));
     }
     let mut tx = app.db.begin_with("BEGIN IMMEDIATE").await?;
     let previous: BTreeMap<_, _> =
@@ -573,15 +534,24 @@ async fn apply_config(
             .map(|s| (s.id.clone(), s))
             .collect();
     let mut changed_config = Vec::new();
-    sqlx::query("INSERT INTO subscriptions(id,name,url,config,interval_seconds,updated_at,checked_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,url=excluded.url,config=excluded.config,interval_seconds=excluded.interval_seconds,updated_at=excluded.updated_at,checked_at=excluded.checked_at,error=''")
-        .bind(id).bind(name).bind(url).bind(snapshot.to_string()).bind(ttl).bind(now()).bind(now()).execute(&mut *tx).await?;
+    // 规范化的实例保存在 sources。订阅原文可能含私密字段，不再写入旧版快照列。
+    let changed = sqlx::query(
+        "INSERT INTO subscriptions(id,name,url,plugin_id,config,interval_seconds,updated_at,checked_at) \
+         VALUES(?,?,?,?,'{}',?,?,?) ON CONFLICT(id) DO UPDATE SET \
+         name=excluded.name,url=excluded.url,config=excluded.config,interval_seconds=excluded.interval_seconds,\
+         updated_at=excluded.updated_at,checked_at=excluded.checked_at,error='' \
+         WHERE subscriptions.plugin_id=excluded.plugin_id AND subscriptions.removed_at=0",
+    ).bind(id).bind(name).bind(url).bind(plugin).bind(ttl).bind(now()).bind(now()).execute(&mut *tx).await?;
+    if changed.rows_affected() == 0 {
+        return Err(Error::bad("订阅已移除或已绑定其他影视源插件"));
+    }
     sqlx::query("UPDATE sources SET present=0 WHERE subscription_id=?")
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    for (source_id, key, plugin, fields, v) in instances {
+    for (source_id, source, fields) in instances {
         if previous.get(&source_id).is_some_and(|s| {
-            s.api != text(&v, "api") || s.detail != text(&v, "detail") || s.plugin_fields != fields
+            s.api != fields.api || s.detail != fields.detail || s.plugin_fields != fields.encoded
         }) {
             changed_config.push(source_id.clone());
         }
@@ -589,19 +559,17 @@ async fn apply_config(
             VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(subscription_id,source_key) DO UPDATE SET \
             name=excluded.name,api=excluded.api,detail=excluded.detail,present=1,upstream_enabled=excluded.upstream_enabled,\
             note=excluded.note,plugin_fields=excluded.plugin_fields WHERE sources.plugin_id=excluded.plugin_id")
-            .bind(source_id).bind(id).bind(key).bind(text(&v,"name")).bind(text(&v,"api"))
-            .bind(text(&v,"detail")).bind(!v["disabled"].as_bool().unwrap_or(false)).bind(text(&v,"_comment"))
-            .bind(plugin).bind(fields).execute(&mut *tx).await?;
+            .bind(source_id).bind(id).bind(source.key).bind(source.name).bind(fields.api)
+            .bind(fields.detail).bind(!source.disabled).bind(source.note)
+            .bind(plugin).bind(fields.encoded).execute(&mut *tx).await?;
         if changed.rows_affected() == 0 {
-            return Err(Error::bad(
-                "更换影视源插件时请使用新的源 ID，以保留旧影片和观看进度",
-            ));
+            return Err(Error::bad("来源已绑定其他影视源插件，请使用新的源 ID"));
         }
     }
-    for plugin in single {
+    if importer.spec.instances == "single" {
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM sources WHERE plugin_id=? AND present=1")
-                .bind(&plugin)
+                .bind(plugin)
                 .fetch_one(&mut *tx)
                 .await?;
         if count > 1 {
@@ -628,7 +596,14 @@ async fn apply_config(
     sqlx::query("DELETE FROM cache WHERE key LIKE 'search:%'")
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
+    {
+        let _current = app
+            .plugins
+            .guard_endpoint(&importer.endpoint)
+            .await
+            .ok_or_else(|| Error::unavailable("影视源插件已停用或重启，请重新导入"))?;
+        tx.commit().await?;
+    }
     inactive.extend(changed_config);
     app.instances.forget(&inactive).await;
     if usage.is_some() || !inactive.is_empty() {
@@ -645,36 +620,52 @@ pub async fn import(app: &App, v: &Value) -> Result<String> {
     if name.is_empty() || name.len() > 128 {
         return Err(Error::bad("请填写订阅名称（最多 128 字节）"));
     }
-    let content = if url.is_empty() {
-        text(v, "content")
-    } else {
-        net::valid_url(&url)?;
-        download_config(app, &url).await?
-    };
-    let config = decode(&content)?;
+    let requested = v
+        .get("plugin_id")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|id| tv_plugin_proto::valid_id(id))
+                .ok_or_else(|| Error::bad("影视源插件 ID 无效"))
+        })
+        .transpose()?;
     let provided = text(v, "id");
-    let id = if provided.is_empty() {
-        guid(&[&random()])
+    let (id, plugin) = if provided.is_empty() {
+        let plugin = requested.ok_or_else(|| Error::bad("请选择提供订阅导入的影视源插件"))?;
+        (guid(&[&random()]), plugin.to_owned())
     } else {
-        let removed: Option<i64> =
-            sqlx::query_scalar("SELECT removed_at FROM subscriptions WHERE id=?")
+        let (removed, owner): (i64, String) =
+            sqlx::query_as("SELECT removed_at,plugin_id FROM subscriptions WHERE id=?")
                 .bind(&provided)
                 .fetch_optional(&app.db)
-                .await?;
-        match removed {
-            None => return Err(Error::missing()),
-            Some(at) if at > 0 => return Err(Error::bad("订阅已移除，请重新导入为新订阅")),
-            _ => {}
+                .await?
+                .ok_or_else(Error::missing)?;
+        if removed > 0 {
+            return Err(Error::bad("订阅已移除，请重新导入为新订阅"));
         }
-        provided
+        if owner.is_empty() || requested.is_some_and(|id| id != owner) {
+            return Err(Error::bad("不能更换订阅绑定的插件，请按影视源插件新建订阅"));
+        }
+        (provided, owner)
     };
-    apply_config(app, &id, &name, &url, &config, usage.as_ref()).await?;
+    let importer = connectors::Importer::get(app, &plugin).await?;
+    apply_config(
+        app,
+        &id,
+        &name,
+        &url,
+        &importer,
+        text(v, "content"),
+        usage.as_ref(),
+    )
+    .await?;
     Ok(id)
 }
+
 pub async fn refresh(app: &App, id: &str) -> Result<()> {
     let _guard = app.refresh_lock.lock().await;
-    let (name, url): (String, String) =
-        sqlx::query_as("SELECT name,url FROM subscriptions WHERE id=? AND removed_at=0")
+    let (name, url, plugin): (String, String, String) =
+        sqlx::query_as("SELECT name,url,plugin_id FROM subscriptions WHERE id=? AND removed_at=0")
             .bind(id)
             .fetch_optional(&app.db)
             .await?
@@ -682,12 +673,13 @@ pub async fn refresh(app: &App, id: &str) -> Result<()> {
     if url.is_empty() {
         return Err(Error::bad("文本导入没有远端地址，请重新导入以更新"));
     }
-    let result = async {
-        let content = download_config(app, &url).await?;
-        let config = decode(&content)?;
-        apply_config(app, id, &name, &url, &config, None).await
+    if plugin.is_empty() {
+        return Err(Error::bad(
+            "此旧订阅包含多个插件的来源，请按影视源插件分开导入",
+        ));
     }
-    .await;
+    let importer = connectors::Importer::get(app, &plugin).await?;
+    let result = apply_config(app, id, &name, &url, &importer, String::new(), None).await;
     if let Err(ref e) = result {
         sqlx::query("UPDATE subscriptions SET checked_at=?,error=? WHERE id=?")
             .bind(now())
@@ -1286,8 +1278,31 @@ pub async fn favorite(app: &App, user: &str, id: &str, on: bool) -> Result<()> {
     }
     Ok(())
 }
+#[derive(Serialize)]
+struct ImportOption {
+    id: String,
+    name: String,
+    hint: String,
+}
+
+async fn importers(app: &App) -> Vec<ImportOption> {
+    app.plugins
+        .statuses()
+        .await
+        .into_iter()
+        .filter(|p| p.status == tv_plugin_proto::PluginStatus::Ready)
+        .filter_map(|p| {
+            Some(ImportOption {
+                id: p.id,
+                name: p.name,
+                hint: p.subscription_hint?,
+            })
+        })
+        .collect()
+}
+
 pub async fn subscription_list(app: &App) -> Result<Value> {
-    let rows:Vec<Subscription>=sqlx::query_as("SELECT id,name,url,interval_seconds,updated_at,checked_at,error,all_users FROM subscriptions WHERE removed_at=0 ORDER BY name,id").fetch_all(&app.db).await?;
+    let rows:Vec<Subscription>=sqlx::query_as("SELECT id,plugin_id,name,url,interval_seconds,updated_at,checked_at,error,all_users FROM subscriptions WHERE removed_at=0 ORDER BY name,id").fetch_all(&app.db).await?;
     let members: Vec<(String, String)> =
         sqlx::query_as("SELECT subscription_id,user_id FROM subscription_users ORDER BY user_id")
             .fetch_all(&app.db)
@@ -1309,12 +1324,12 @@ pub async fn subscription_list(app: &App) -> Result<Value> {
         })
         .collect();
     Ok(
-        json!({"subscriptions":rows.into_iter().map(|Subscription{id,name,url,interval_seconds,updated_at,checked_at,error,all_users}| {
+        json!({"importers":importers(app).await,"subscriptions":rows.into_iter().map(|Subscription{id,plugin_id,name,url,interval_seconds,updated_at,checked_at,error,all_users}| {
             let user_ids: Vec<String> = members.iter().filter(|(sub,_)|sub==&id).map(|(_,user)|user.clone()).collect();
             // 仅管理员复用现有授权结构：非全员且未分配任何普通成员。
             let mode = if all_users {access::UsageMode::All} else if user_ids.is_empty() {access::UsageMode::Admins} else {access::UsageMode::Selected};
             let usage = access::Usage { mode, user_ids };
-            json!({"id":id,"name":name,"url":url,"interval_seconds":interval_seconds,"updated_at":updated_at,"checked_at":checked_at,"error":error,"usage":usage})
+            json!({"id":id,"plugin_id":plugin_id,"name":name,"url":url,"interval_seconds":interval_seconds,"updated_at":updated_at,"checked_at":checked_at,"error":error,"usage":usage})
         }).collect::<Vec<_>>(),"sources":current}),
     )
 }
@@ -1458,14 +1473,18 @@ pub async fn maintenance(app: App) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         app.plugin_store.clear_expired().await;
-        let due: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM subscriptions WHERE removed_at=0 AND url<>'' AND checked_at+interval_seconds<?",
+        let due: Vec<(String,String)> = sqlx::query_as(
+            "SELECT id,plugin_id FROM subscriptions WHERE removed_at=0 AND url<>'' AND checked_at+interval_seconds<?",
         )
         .bind(now())
         .fetch_all(&app.db)
         .await
         .unwrap_or_default();
-        for id in due {
+        let ready = importers(&app).await;
+        for (id, plugin_id) in due {
+            if !ready.iter().any(|plugin| plugin.id == plugin_id) {
+                continue;
+            }
             if let Err(e) = refresh(&app, &id).await {
                 tracing::warn!(subscription=%id,reason=%e.1,"订阅更新失败，继续使用已有配置");
             }

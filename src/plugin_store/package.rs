@@ -38,14 +38,7 @@ pub(super) fn index_url() -> String {
 
 pub(super) async fn index(app: &App) -> Result<Value> {
     let url = index_url();
-    let index = match net::json(app, &url).await {
-        Ok(data) => data,
-        Err(_) if url == INDEX => {
-            // 在首次发布附件前，保留随版本提供的目录及插件介绍。
-            serde_json::from_str(include_str!("../../plugins/index.json")).expect("随包索引已校验")
-        }
-        Err(error) => return Err(error),
-    };
+    let index = net::json(app, &url).await?;
     validate_index(&index)?;
     Ok(index)
 }
@@ -302,7 +295,7 @@ pub(super) async fn remove(app: &App, id: &str, rollback: bool) -> Result<()> {
         .any(|s| s.id == id && s.origin == "local")
     {
         return Err(Error::bad(
-            "出厂插件可停用，只有自行安装的插件可以卸载或回滚",
+            "外部目录中的插件由部署者管理，只有本地安装的插件可以卸载或回滚",
         ));
     }
     let backup = app.data_dir.join("plugins/.backup").join(id);

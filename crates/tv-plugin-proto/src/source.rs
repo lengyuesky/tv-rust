@@ -4,6 +4,30 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// 仅传送原始订阅文本。订阅地址、账号和授权由宿主管理。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportRequest {
+    pub content: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportResponse {
+    pub interval_seconds: i64,
+    pub sources: Vec<ImportedSource>,
+}
+
+/// 单个订阅内的来源键保持稳定，实例归属由宿主按调用的插件确定。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedSource {
+    pub key: String,
+    pub name: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub disabled: bool,
+    pub fields: serde_json::Value,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceSearchRequest {
     pub handle: String,

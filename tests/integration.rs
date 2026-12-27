@@ -1,3 +1,5 @@
+mod support;
+
 use axum::{
     Router,
     body::Body,
@@ -161,6 +163,8 @@ async fn harness() -> Harness {
         axum::serve(listener, upstream).await.unwrap();
     });
     let dir = tempfile::tempdir().unwrap();
+    support::install_plugin(dir.path(), "sources", "lunatv").unwrap();
+    support::install_plugin(dir.path(), "services", "fntv").unwrap();
     let app = App::new(dir.path().into(), true, String::new())
         .await
         .unwrap();
@@ -191,9 +195,12 @@ async fn harness() -> Harness {
         client: "web".into(),
     };
     let config = json!({"cache_time":7200,"api_site":{"same.key":{"name":"测试源","api":format!("{base}/api"),"_comment":"说明"}}});
-    catalog::import(&app, &json!({"name":"订阅一","content":config.to_string()}))
-        .await
-        .unwrap();
+    catalog::import(
+        &app,
+        &json!({"name":"订阅一","plugin_id":"lunatv","content":config.to_string()}),
+    )
+    .await
+    .unwrap();
     let source = catalog::sources(&app).await.unwrap().remove(0);
     let f=ingest_vod(&app,&source,&json!({"vod_id":1,"vod_name":"测试电影","vod_year":"2026","vod_play_from":"line","vod_play_url":format!("正片${base}/video.mp4")}),true).await.unwrap().unwrap();
     let ep = catalog::episodes(&app, &f.id).await.unwrap().remove(0);
@@ -747,7 +754,7 @@ async fn subscription_usage_is_atomic_admin_only_and_preserved_by_updates() {
         .fetch_one(&h.app.db)
         .await
         .unwrap();
-    assert!(catalog::import(&h.app,&json!({"name":"无效分配","content":config,"usage":{"mode":"selected","user_ids":["missing"]}})).await.is_err());
+    assert!(catalog::import(&h.app,&json!({"name":"无效分配","plugin_id":"lunatv","content":config,"usage":{"mode":"selected","user_ids":["missing"]}})).await.is_err());
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM subscriptions")
             .fetch_one(&h.app.db)
@@ -768,7 +775,7 @@ async fn admins_only_subscriptions_support_import_edit_refresh_and_restart() {
         &h,
         "POST",
         "/api/subscriptions",
-        json!({"name":"管理员订阅","content":config,"usage":admins}),
+        json!({"name":"管理员订阅","plugin_id":"lunatv","content":config,"usage":admins}),
         Some(&h.raw),
     )
     .await;
@@ -928,7 +935,7 @@ async fn admins_only_subscriptions_support_import_edit_refresh_and_restart() {
             .fetch_one(&restarted.db)
             .await
             .unwrap(),
-        7
+        8
     );
 }
 
@@ -1263,7 +1270,7 @@ async fn revoking_access_interrupts_a_waiting_stream_without_affecting_admin() {
 async fn removing_a_subscription_is_idempotent_and_preserves_personal_records() {
     let h = harness().await;
     let original = catalog::sources(&h.app).await.unwrap().remove(0);
-    let second = catalog::import(&h.app, &json!({"name":"其他订阅","content":json!({"api_site":{"other":{"name":"其他源","api":original.api}}}).to_string()})).await.unwrap();
+    let second = catalog::import(&h.app, &json!({"name":"其他订阅","plugin_id":"lunatv","content":json!({"api_site":{"other":{"name":"其他源","api":original.api}}}).to_string()})).await.unwrap();
     catalog::favorite(&h.app, &h.who.user.id, &h.film, true)
         .await
         .unwrap();
@@ -1362,9 +1369,12 @@ async fn removing_a_subscription_is_idempotent_and_preserves_personal_records() 
         .await
         .is_err()
     );
-    let imported = catalog::import(&h.app, &json!({"name":"订阅一","content":config}))
-        .await
-        .unwrap();
+    let imported = catalog::import(
+        &h.app,
+        &json!({"name":"订阅一","plugin_id":"lunatv","content":config}),
+    )
+    .await
+    .unwrap();
     assert_ne!(imported, original.subscription_id);
     assert!(!catalog::source(&h.app, &original.id).await.unwrap().present);
 }
@@ -1470,6 +1480,14 @@ async fn legacy_removals_are_migrated_once_without_losing_favorites() {
     assert!(legacy.2.is_empty());
     let listing = catalog::subscription_list(&app).await.unwrap();
     assert_eq!(listing["subscriptions"].as_array().unwrap().len(), 2);
+    assert!(
+        listing["subscriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["plugin_id"] == "lunatv")
+    );
+    assert_eq!(listing["importers"], json!([]));
     assert_eq!(listing["sources"].as_array().unwrap().len(), 1);
     assert_eq!(
         catalog::personal(&app, "user", "favorites").await.unwrap()[0]["available"],
@@ -1490,7 +1508,7 @@ async fn legacy_removals_are_migrated_once_without_losing_favorites() {
             .fetch_one(&again.db)
             .await
             .unwrap(),
-        7
+        8
     );
 }
 
@@ -1579,7 +1597,7 @@ async fn poster_urls_are_resolved_and_backups_only_use_the_same_known_work() {
     let wrapper_url = "https://wrapper.example/?url=https%3A%2F%2Forigin.example%2Fapi%2Fvod";
     let subscription = catalog::import(&h.app, &json!({
         "name":"封装接口",
-        "content":json!({"api_site":{"wrapped":{"name":"封装源","api":wrapper_url}}}).to_string()
+        "plugin_id":"lunatv","content":json!({"api_site":{"wrapped":{"name":"封装源","api":wrapper_url}}}).to_string()
     })).await.unwrap();
     let wrapped = catalog::sources(&h.app)
         .await
@@ -1700,17 +1718,6 @@ async fn app_seed_recommendation(app: &App, id: &str, title: &str) {
 }
 
 #[test]
-fn config_accepts_json_base58_domains_and_comments() {
-    let input=json!({"cache_time":7200,"api_site":{"sample.domain":{"name":"备注不是停用","api":"https://example.com/provide/vod/from/foo/at/json","_comment":"备用"}}}).to_string();
-    let direct = catalog::decode(&input).unwrap();
-    let encoded = bs58::encode(input.as_bytes()).into_string();
-    assert_eq!(catalog::decode(&encoded).unwrap(), direct);
-    assert!(catalog::decode("{} ").is_err());
-    assert!(
-        catalog::decode(r#"{"api_site":{"bad":{"name":"x","api":"file:///etc/passwd"}}}"#).is_err()
-    );
-}
-#[test]
 fn api_parameters_preserve_original_paths_and_proxy_wrapper() {
     let url = tv_plugin_lunatv::api_url(
         "https://example.com/provide/vod/from/a?foo=bar",
@@ -1785,9 +1792,12 @@ async fn imports_are_empty_by_default_and_stable_across_updates() {
     .await
     .unwrap();
     assert!(!catalog::source(&h.app, &initial.id).await.unwrap().enabled);
-    catalog::import(&h.app, &json!({"name":"另一订阅","content":config}))
-        .await
-        .unwrap();
+    catalog::import(
+        &h.app,
+        &json!({"name":"另一订阅","plugin_id":"lunatv","content":config}),
+    )
+    .await
+    .unwrap();
     let all = catalog::sources(&h.app).await.unwrap();
     assert_eq!(all.len(), 2);
     assert_ne!(all[0].id, all[1].id);
@@ -1925,7 +1935,7 @@ async fn continue_watching_groups_sources_without_merging_progress_or_user_recor
     let primary = catalog::sources(&h.app).await.unwrap().remove(0);
     let subscription = catalog::import(
         &h.app,
-        &json!({"name":"继续观看订阅","content":json!({"api_site":{
+        &json!({"name":"继续观看订阅","plugin_id":"lunatv","content":json!({"api_site":{
         "a":{"name":"观看源A","api":primary.api},
         "b":{"name":"观看源B","api":primary.api},
         "c":{"name":"观看源C","api":primary.api}
@@ -2112,7 +2122,7 @@ async fn playback_sources_discover_only_the_same_work_and_obey_access() {
         .join("/switch-api")
         .unwrap()
         .to_string();
-    let subscription = catalog::import(&h.app, &json!({"name":"换源订阅","content":json!({"api_site":{"backup":{"name":"备用源","api":api}}}).to_string()})).await.unwrap();
+    let subscription = catalog::import(&h.app, &json!({"name":"换源订阅","plugin_id":"lunatv","content":json!({"api_site":{"backup":{"name":"备用源","api":api}}}).to_string()})).await.unwrap();
     let path = format!("/api/films/{}/sources", h.film);
     let hits = h.hits.load(Ordering::Relaxed);
     let (status, cached) = request(&h, "GET", &path, json!({}), Some(&h.member_raw)).await;
@@ -3788,7 +3798,7 @@ async fn subscriptions_include_recent_active_source_health_only_for_admins() {
         .unwrap();
     let subscription = catalog::import(
         &h.app,
-        &json!({"name":"视频源可用性订阅","content":json!({"api_site":{
+        &json!({"name":"视频源可用性订阅","plugin_id":"lunatv","content":json!({"api_site":{
             "blocked":{"name":"拒绝源","api":primary.api},
             "healthy":{"name":"可用源","api":primary.api},
             "unprobed":{"name":"未探测源","api":primary.api}
@@ -4037,7 +4047,7 @@ async fn native_source_choices_use_source_health_after_quality_and_before_id() {
         .collect();
     let subscription = catalog::import(
         &h.app,
-        &json!({"name":"来源排序可用性订阅","content":json!({"api_site":api_site}).to_string()}),
+        &json!({"name":"来源排序可用性订阅","plugin_id":"lunatv","content":json!({"api_site":api_site}).to_string()}),
     )
     .await
     .unwrap();
@@ -4198,7 +4208,7 @@ async fn native_source_choices_use_source_health_after_quality_and_before_id() {
 async fn background_source_quality_leaves_playback_capacity_and_rechecks_revoked_access() {
     let h = harness().await;
     let source = catalog::sources(&h.app).await.unwrap().remove(0);
-    let subscription = catalog::import(&h.app,&json!({"name":"画质授权订阅","content":json!({"api_site":{"quality":{"name":"画质源","api":source.api}}}).to_string()})).await.unwrap();
+    let subscription = catalog::import(&h.app,&json!({"name":"画质授权订阅","plugin_id":"lunatv","content":json!({"api_site":{"quality":{"name":"画质源","api":source.api}}}).to_string()})).await.unwrap();
     let target_source = catalog::sources(&h.app)
         .await
         .unwrap()
@@ -4276,7 +4286,7 @@ async fn source_switch_matches_labels_without_copying_personal_progress() {
     let config = json!({"api_site":{"same.key":{"name":"另一来源","api":original_source.api}}});
     let subscription = catalog::import(
         &h.app,
-        &json!({"name":"第二订阅","content":config.to_string()}),
+        &json!({"name":"第二订阅","plugin_id":"lunatv","content":config.to_string()}),
     )
     .await
     .unwrap();
@@ -5270,7 +5280,7 @@ async fn cached_native_media(h: &Harness, episode: &str, width: u64, height: u64
 async fn native_source_versions_match_the_actual_episode_sort_quality_and_keep_source_progress() {
     let h = harness().await;
     let primary = catalog::sources(&h.app).await.unwrap().remove(0);
-    let subscription = catalog::import(&h.app,&json!({"name":"原生候选订阅","content":json!({"api_site":{"b":{"name":"🎬红牛资源","api":primary.api},"c":{"name":"🎬金鹰点播","api":primary.api}}}).to_string()})).await.unwrap();
+    let subscription = catalog::import(&h.app,&json!({"name":"原生候选订阅","plugin_id":"lunatv","content":json!({"api_site":{"b":{"name":"🎬红牛资源","api":primary.api},"c":{"name":"🎬金鹰点播","api":primary.api}}}).to_string()})).await.unwrap();
     let sources: Vec<_> = catalog::sources(&h.app)
         .await
         .unwrap()
@@ -5292,7 +5302,7 @@ async fn native_source_versions_match_the_actual_episode_sort_quality_and_keep_s
     let c = ingest_vod(&h.app,unknown,&json!({"vod_id":6103,"vod_name":"原生换源剧集","vod_year":"2026","type_name":"电视剧","vod_remarks":"4K蓝光","vod_play_from":"lzm3u8","vod_play_url":format!("第三集${url}")}),true).await.unwrap().unwrap();
     let wrong = ingest_vod(&h.app,secondary,&json!({"vod_id":6104,"vod_name":"原生换源剧集","vod_year":"2025","type_name":"电视剧","vod_play_from":"line","vod_play_url":format!("第三集${url}")}),true).await.unwrap().unwrap();
     let ambiguous = ingest_vod(&h.app,unknown,&json!({"vod_id":6105,"vod_name":"原生换源剧集","vod_year":"2026","type_name":"电视剧","vod_play_from":"line","vod_play_url":format!("第01-03集${url}")}),true).await.unwrap().unwrap();
-    let hidden_subscription = catalog::import(&h.app,&json!({"name":"原生隐藏订阅","usage":{"mode":"admins","user_ids":[]},"content":json!({"api_site":{"hidden":{"name":"原生隐藏源","api":primary.api}}}).to_string()})).await.unwrap();
+    let hidden_subscription = catalog::import(&h.app,&json!({"name":"原生隐藏订阅","usage":{"mode":"admins","user_ids":[]},"plugin_id":"lunatv","content":json!({"api_site":{"hidden":{"name":"原生隐藏源","api":primary.api}}}).to_string()})).await.unwrap();
     let hidden = catalog::sources(&h.app)
         .await
         .unwrap()
@@ -5915,14 +5925,14 @@ async fn native_hls_fixture(h: &Harness, extensionless: bool) -> Vec<catalog::Ep
 async fn native_direct_fallback_fixture(h: &Harness) -> (catalog::Episode, catalog::Episode) {
     let primary = catalog::sources(&h.app).await.unwrap().remove(0);
     let base = url::Url::parse(&catalog::episode(&h.app, &h.episode).await.unwrap().url).unwrap();
-    let subscription = catalog::import(&h.app, &json!({"name":"直链预检来源","content":json!({"api_site":{"clear":{"name":"可直链测试源","api":primary.api}}}).to_string()})).await.unwrap();
+    let subscription = catalog::import(&h.app, &json!({"name":"直链预检来源","plugin_id":"lunatv","content":json!({"api_site":{"clear":{"name":"可直链测试源","api":primary.api}}}).to_string()})).await.unwrap();
     let alternate = catalog::sources(&h.app)
         .await
         .unwrap()
         .into_iter()
         .find(|source| source.subscription_id == subscription)
         .unwrap();
-    let hidden_subscription = catalog::import(&h.app, &json!({"name":"受限直链来源","usage":{"mode":"admins","user_ids":[]},"content":json!({"api_site":{"hidden":{"name":"受限直链源","api":primary.api}}}).to_string()})).await.unwrap();
+    let hidden_subscription = catalog::import(&h.app, &json!({"name":"受限直链来源","usage":{"mode":"admins","user_ids":[]},"plugin_id":"lunatv","content":json!({"api_site":{"hidden":{"name":"受限直链源","api":primary.api}}}).to_string()})).await.unwrap();
     let hidden = catalog::sources(&h.app)
         .await
         .unwrap()
@@ -6407,7 +6417,7 @@ async fn native_playback_never_delivers_web_player_pages_as_media() {
     let base = url::Url::parse(&catalog::episode(&h.app, &h.episode).await.unwrap().url).unwrap();
     let page = base.join("/play/web-page").unwrap();
     let clear = base.join("/clear.m3u8").unwrap();
-    let subscription = catalog::import(&h.app, &json!({"name":"网页线路备选订阅","content":json!({"api_site":{"playable":{"name":"可播放备选源","api":primary.api}}}).to_string()})).await.unwrap();
+    let subscription = catalog::import(&h.app, &json!({"name":"网页线路备选订阅","plugin_id":"lunatv","content":json!({"api_site":{"playable":{"name":"可播放备选源","api":primary.api}}}).to_string()})).await.unwrap();
     let alternate = catalog::sources(&h.app)
         .await
         .unwrap()
@@ -6552,7 +6562,7 @@ async fn native_forbidden_proxy_recovers_with_stale_probes_while_source_discover
     let h = harness().await;
     let (original, target) = native_direct_fallback_fixture(&h).await;
     let primary = catalog::sources(&h.app).await.unwrap().remove(0);
-    let slow_subscription = catalog::import(&h.app, &json!({"name":"慢速识别订阅","content":json!({"api_site":{"slow":{"name":"慢速识别源","api":primary.api}}}).to_string()})).await.unwrap();
+    let slow_subscription = catalog::import(&h.app, &json!({"name":"慢速识别订阅","plugin_id":"lunatv","content":json!({"api_site":{"slow":{"name":"慢速识别源","api":primary.api}}}).to_string()})).await.unwrap();
     let slow = catalog::sources(&h.app)
         .await
         .unwrap()
@@ -8738,7 +8748,7 @@ async fn native_episode_play_item_guid_matches_episode_list_and_resumes_across_s
     let blocked = base.join("/blocked.m3u8").unwrap().to_string();
     let second_sub = catalog::import(
         &h.app,
-        &json!({"name":"第二剧集源","content":json!({"api_site":{"tv.b":{"name":"可直链备选源","api":first_source.api}}}).to_string()}),
+        &json!({"name":"第二剧集源","plugin_id":"lunatv","content":json!({"api_site":{"tv.b":{"name":"可直链备选源","api":first_source.api}}}).to_string()}),
     )
     .await
     .unwrap();
@@ -8886,7 +8896,7 @@ async fn native_client_direct_menu_switches_to_server_blocked_and_disconnected_s
     });
     let dropped_url = format!("http://{drop_addr}/disconnect.m3u8");
 
-    let mk_source = |key: &str, name: &str| json!({"name":name,"content":json!({"api_site":{key:{"name":name,"api":first_source.api}}}).to_string()});
+    let mk_source = |key: &str, name: &str| json!({"name":name,"plugin_id":"lunatv","content":json!({"api_site":{key:{"name":name,"api":first_source.api}}}).to_string()});
     let sub_unprobed = catalog::import(&h.app, &mk_source("unprobed.b", "未探测444源"))
         .await
         .unwrap();
@@ -9040,7 +9050,7 @@ async fn source_switch_matches_movie_quality_labels_and_episode_suffixes_without
     let source = catalog::sources(&h.app).await.unwrap().remove(0);
     let second_sub = catalog::import(
         &h.app,
-        &json!({"name":"匹配验收第二源","content":json!({"api_site":{"match.b":{"name":"第二源","api":source.api}}}).to_string()}),
+        &json!({"name":"匹配验收第二源","plugin_id":"lunatv","content":json!({"api_site":{"match.b":{"name":"第二源","api":source.api}}}).to_string()}),
     )
     .await
     .unwrap();

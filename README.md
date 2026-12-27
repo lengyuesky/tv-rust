@@ -4,9 +4,9 @@
 
 Rust 影视聚合服务与中文 React/TypeScript 网页，兼容 LunaTV 配置和飞牛播放器。网页与飞牛使用同一套家庭账号，同一用户共享收藏、历史与进度。
 
-宿主通过独立进程加载影视源和客户端服务。镜像预装 LunaTV 影视源插件和飞牛播放器服务插件，管理员可在“设置 → 插件管理”中查看状态、启停、安装和回滚。开发接口和包格式见 [插件协议 v1](docs/plugin-protocol.md)。
+新数据卷首次启动时，插件列表为空。管理员在“设置 → 插件管理”安装影视源插件后，从该插件的“导入订阅”添加视频源。需要用飞牛播放器连接时，再安装对应的客户端服务插件。每个插件作为独立进程运行，可单独升级、停用、回滚和卸载。[插件协议 v1](docs/plugin-protocol.md)
 
-支持 JSON、Base58 文本、订阅 URL、手动及定时刷新、多订阅源归属和按源启停；首次启动的视频源为空，由管理员导入。管理员的“订阅与视频源”按近 7 天的活跃线路探测显示可用性；至少 3 条线路全部被上游拒绝时提示“服务器无法访问”，不会自动禁用视频源。电影、剧集可聚合搜索、查看详情、选集、播放 MP4/HLS、换源与续播。豆瓣推荐不可用时仍可使用搜索与个人数据。
+“订阅与视频源”用于管理已有订阅的使用范围、刷新和视频源启停。该页按近 7 天的活跃线路探测显示可用性，至少 3 条线路全部被上游拒绝时提示“服务器无法访问”。电影、剧集可聚合搜索、查看详情、选集、播放 MP4/HLS、换源与续播。豆瓣推荐不可用时仍可使用搜索与个人数据。
 
 移除订阅会同步移出当前源管理列表，保留个人收藏与观看记录。搜索按片名相关性排序并过滤上游夹带的无关条目。网页封面由浏览器直接获取，在“设置 → 封面设置”选择 LunaTV 使用的腾讯云 CDN、阿里云 CDN 或自定义图片源，默认腾讯云，按账号保存并跨设备同步。加载失败时自动重试并切换 CDN，再尝试同作品备用封面；全部失败后显示片名占位。
 
@@ -24,7 +24,7 @@ docker compose pull
 docker compose up -d
 ```
 
-打开 `http://服务器地址:3000`，设置管理员，再到“设置 → 订阅与视频源”导入配置。其他家庭成员在“家庭账号”中创建。
+打开 `http://服务器地址:3000`，创建管理员账号。进入“设置 → 插件管理 → 安装插件”，按下文安装所需插件。其他家庭成员在“家庭账号”中创建。
 
 `.env` 中的设置：
 
@@ -42,43 +42,45 @@ docker buildx build --platform linux/amd64 --load -t tv-rust:amd64 .
 docker buildx build --platform linux/arm64 --load -t tv-rust:arm64 .
 ```
 
-本地构建后，将 `compose.yaml` 中的 `image` 改为对应的本地镜像标签，再执行 `docker compose up -d`。构建时，Docker 将 LunaTV 和飞牛的 `plugin.json` 及对应架构的程序复制到 `/app/plugins`。修改仓库里的预装清单后，需重新构建镜像并用新镜像重建容器。数据卷 `/data/plugins` 中的同 ID 插件优先。
+本地构建后，将 `compose.yaml` 中的 `image` 改为对应的本地镜像标签，再执行 `docker compose up -d`。Docker 镜像只交付宿主、网页和媒体工具。管理页安装的插件保存在数据卷 `/data/plugins` 中，重建容器后仍可用。
 
 旧版部署与播放测试见 [2026 年 11 月验收记录](docs/verification-20261112.md)。
 
 ## 插件与订阅
 
-每个插件运行一个独立程序。影视源插件负责上游搜索、详情、线路和取链，服务插件负责客户端路由和协议转换。宿主负责账号、授权、目录、跨源匹配、进度、探测和媒体交付。
+影视源插件负责订阅解析、来源配置校验、搜索、详情、线路和取链。客户端服务插件负责挂载入口和协议转换。宿主负责账号、授权、网络策略、刷新调度、数据存储、跨源匹配、进度、探测和媒体交付。
 
-- 旧库首次启动自动升级到版本 7，已有来源归入 `lunatv`，原有影片、单集、收藏、进度和来源授权沿用原 ID。旧飞牛菜单归入 `fntv`。
-- 旧 JSON、Base58 和 URL 订阅可继续导入。每个 `api_site` 条目对应一个来源实例，省略 `plugin` 时使用 `lunatv`。自定义源通过 `plugin` 指定已安装的插件 ID，通过 `fields` 提供实例字段。更换插件时使用新的来源键。
-- 在“设置 → 插件管理”选择插件目录、下载地址或本地 `.tar.gz` 文件。预检后核对名称、版本、摘要及挂载路径，再确认安装。插件以服务账号执行本机代码，请只安装可信发布者提供的包。首次安装缺少必填设置时，先保存设置再启用。
-- 同 ID 的本地包优先于镜像预装包。升级本地包时保留上一版，启动失败自动恢复。卸载本地包会恢复可用的出厂版本。出厂插件可停用。订阅、设置和观看记录独立保存在数据卷中。
-- 停用影视源插件会从搜索和播放中移除对应来源，重新启用后可继续使用。停用飞牛服务后，飞牛入口和已签发的菜单返回 503。网页仍可管理插件。健康接口 `/api/health` 的 `plugins` 对象显示两个出厂插件的状态。
+1. 在“安装插件”中选择插件目录、下载地址或本地 `.tar.gz` 文件。核对预检显示的名称、版本、摘要及挂载路径，再确认安装。插件以服务账号执行本机代码，请只安装可信发布者提供的包。缺少必填设置时，先保存设置再启用。
+2. 在已运行的影视源插件旁点击“导入订阅”。例如，LunaTV 影视源 `0.2.0` 起支持含 `api_site` 的 JSON、Base58 文本及返回这些内容的订阅 URL。每个条目对应一个来源，显式填写的 `plugin` 必须与所选插件 ID 一致。其他插件支持的格式见各自的导入提示。
+3. 在“订阅与视频源”查看归属、调整权限和启停单个来源。每份订阅绑定一个插件。URL 订阅的手动和定时刷新都交给原插件解析，失败时保留上次成功的配置。停用或卸载插件会暂停对应订阅的导入和刷新，相关来源退出搜索和播放。装回并启用同 ID 的兼容版本即可继续使用。
+4. 使用外部播放器时，安装对应的客户端服务插件，在“客户端与数据”查看连接说明。健康接口 `/api/health` 的 `plugins` 显示已发现的插件及状态，空宿主返回 `{}`。
 
-默认目录读取 [最新稳定版插件索引](https://github.com/lengyuesky/tv-rust/releases/latest/download/index.json)。在首次发布或目录暂不可达时，网页显示随包提供的目录说明，此时可使用本地文件或下载地址安装。
+插件目录从 GitHub Release 读取。首次发布前或目录暂不可达时，可使用独立构建的本地包或下载地址。升级本地包时保留上一版，启动失败自动恢复。[默认插件索引](https://github.com/lengyuesky/tv-rust/releases/latest/download/index.json) · [独立打包方法](docs/plugin-protocol.md#独立打包和发布)
 
-## GitHub Actions 镜像发布
+**从预装插件的旧镜像升级**时，请先备份并准备所需的 Linux 插件包。旧镜像中的程序随容器更换而移除，原先依赖预装包的用户需要在插件管理中安装 LunaTV 和所需的客户端服务。旧库自动升级至 v8，保留来源、收藏、进度和授权。v7 以前的来源归入 `lunatv`，旧飞牛菜单归入 `fntv`。v7 订阅按当前来源确定归属，仍含多种插件的订阅暂停刷新，请按插件分别导入。
+
+## GitHub Actions 镜像与插件发布
 
 [检查与镜像发布工作流](.github/workflows/check.yml) 先运行格式、Clippy、Rust 测试和网页构建，再让 AMD64 与 ARM64 各使用一台原生 Ubuntu runner 并行构建。公开仓库的 `ubuntu-24.04` 和 `ubuntu-24.04-arm` 均为 [4 核、16 GB 内存的免费标准 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories)，并行构建阶段合计可用 8 核、32 GB。Rust 使用每台 runner 的全部可用 CPU，依赖单独分层并按架构保存构建缓存，保留 release 优化。
 
-检查使用 runner 现有编译工具，固定并缓存通过 AMD64 受控素材验证的 FFprobe 测试工具，避免重复运行 Ubuntu 系统包安装。网页只构建一次，再将同一产物交给两种架构。每个架构只执行一次 Docker 构建，同时导出本地镜像和 GHCR 摘要；本地镜像通过普通用户、只读文件系统下的空启动、健康接口、网页和 FFprobe 检查后，才合并清单并更新发布标签。缓存上传失败不阻断镜像发布。普通本地 `docker build` 仍可直接从源码构建完整镜像。
+网页构建一次，交给两种架构复用。独立的 `plugin-binaries` 目标生成插件程序，打包任务将两种 Linux 架构合并为每个插件各自的安装包。宿主镜像在普通用户、只读根文件系统下验证空启动、健康接口、网页和 FFprobe，再通过管理 API 安装插件包、导入订阅、停用及卸载。两种架构都通过后才合并镜像清单并更新标签。
 
 工作流使用 `GITHUB_TOKEN` 授权 GHCR。构建故障原因和本轮验证见 [构建优化记录](docs/build-20261119.md)。
 
-| 触发方式                          | 发布标签                             |
-| --------------------------------- | ------------------------------------ |
-| 推送 `main` 或在 `main` 手动运行  | `latest`、`sha-<完整提交 SHA>`       |
-| 推送版本标签，如 `v0.1.0`         | `0.1.0`、`0.1`、`sha-<完整提交 SHA>` |
-| Pull Request 或在其他分支手动运行 | 检查与原生构建                       |
+| 触发方式 | 发布内容 |
+| --- | --- |
+| 推送 `main` 或在 `main` 手动运行 | 宿主镜像 `latest`、`sha-<完整提交 SHA>`，测试用插件包保存在此次 Actions 产物中 |
+| 推送稳定插件标签，如 `plugins-v0.2.0` | 独立的插件 Release、安装索引与校验文件 |
+| 推送稳定宿主标签，如 `v0.1.0` | 宿主镜像 `0.1.0`、`0.1`、`sha-<完整提交 SHA>` 及独立的插件附件 |
+| Pull Request 或在其他分支手动运行 | 检查、双架构构建与安装验收 |
 
-版本标签必须与 Rust 和网页的版本一致。公开镜像地址为 `ghcr.io/lengyuesky/tv-rust`，Docker 会按主机架构选择 AMD64 或 ARM64。
+宿主版本标签必须与 Rust 和网页的版本一致。公开镜像地址为 `ghcr.io/lengyuesky/tv-rust`，Docker 会按主机架构选择 AMD64 或 ARM64。
 
-推送稳定版标签（如 `v0.1.0`）时，工作流还会从两种架构的镜像中提取插件，在 GitHub Release 附上每个插件的双架构安装包、`index.json` 和 `SHA256SUMS`。插件版本取自各自的 Cargo 包和清单。
+插件 Release 附带每个插件的双架构安装包、`index.json` 和 `SHA256SUMS`。插件版本取自各自的 Cargo 包和清单。开发构建可从对应 Actions 运行的 `plugin-packages` 下载压缩包，解压后在“本地文件”中分别上传所需的 `.tar.gz`。
 
 ## 飞牛连接和播放
 
-在飞牛播放器中添加同一个服务根地址，使用网页账号登录。首页的电影、剧集目录来自当前账号的收藏与观看记录。原生搜索查询当前账号获准使用且已启用的视频源。
+安装并启用飞牛播放器服务后，在播放器中添加同一个服务根地址，使用网页账号登录。首页的电影、剧集目录来自当前账号的收藏与观看记录。原生搜索查询当前账号获准使用且已启用的视频源。
 
 插件版已用本机 Runner 2（飞牛 `1.13.1 / 1131051`）和受控视频实测。MP4、单层和多层 HLS 均能播放。允许转发时，已验证 AES-128 HLS 解密播放、播放中换源、切回原画和片尾重新播放。开启“禁止转发”后，普通多层 HLS 可直接读取上游分片并续播。
 
@@ -168,7 +170,7 @@ docker compose exec tv-rust tv-rust backup /data/before-plugins.sqlite
 docker compose cp tv-rust:/data/before-plugins.sqlite ./backups/before-plugins.sqlite
 ```
 
-**已运行插件版**时，在网页“设置 → 飞牛与数据”下载备份归档，或执行以下命令。
+**已运行插件版**时，在网页“设置 → 客户端与数据”下载备份归档，或执行以下命令。
 
 ```sh
 mkdir -p -m 700 backups
@@ -176,7 +178,7 @@ docker compose exec tv-rust tv-rust backup /data/manual-backup.tar.gz
 docker compose cp tv-rust:/data/manual-backup.tar.gz ./backups/manual-backup.tar.gz
 ```
 
-归档包含一致性快照 `tv.sqlite`，其中包括 WAL 已提交的数据。如果存在私密插件或实例配置，宿主会校验并打包配套的 `plugin.key`。请把归档存放在受限位置，持有归档的人可读取私密设置。自定义插件程序需另存原始安装包。
+归档包含一致性快照 `tv.sqlite`，其中包括 WAL 已提交的数据。如果存在私密插件或实例配置，宿主会校验并打包配套的 `plugin.key`。请把归档存放在受限位置，持有归档的人可读取私密设置。插件程序需另存原始安装包。
 
 网页的“仅下载 SQLite 快照”、`GET /api/backup` 以及 `tv-rust backup 新文件.sqlite` 提供单独的 SQLite 文件。使用这条路径时，若数据卷中有 `plugin.key`，请同时单独保管。
 
@@ -207,7 +209,7 @@ docker compose run --rm --no-deps --user root \
 docker compose up -d
 ```
 
-迁移到新数据卷后，在“插件管理”中装回相同 ID 和兼容版本的自定义插件。若提示密钥不匹配，请恢复这份数据库对应的 `plugin.key` 后重启服务。
+迁移到新数据卷后，在“插件管理”中装回相同 ID 和兼容版本的插件。若提示密钥不匹配，请恢复这份数据库对应的 `plugin.key` 后重启服务。
 
 忘记管理员密码时，可在本机运行恢复命令，新密码从标准输入读取：
 
@@ -226,13 +228,17 @@ cd web
 npm ci
 npm run build
 cd ..
-cargo build --locked --workspace --bins
 cargo run --locked -p tv-rust
 ```
 
-宿主先查找 `TV_DATA_DIR/plugins/` 中的本地包。未设置 `TV_BUNDLED_PLUGINS` 时，调试版再从仓库 `plugins/` 读取清单，从宿主程序所在目录加载插件程序。独立部署 release 版时，可将该变量指向包含 `sources/` 和 `services/` 的已解包目录，或通过管理页安装。验证纯宿主启动时，将 `TV_BUNDLED_PLUGINS` 显式设为空字符串，并选用没有本地插件的数据目录。
+调试版和发布版默认只从 `TV_DATA_DIR/plugins/` 发现已安装的插件。需要额外加载已解包的插件时，可显式将 `TV_BUNDLED_PLUGINS` 指向包含 `sources/` 和 `services/` 的外部目录，本地安装的同 ID 包优先。开发机上可另开终端构建本机安装包，再从管理页上传。Docker 部署请使用 Linux 包。
 
-只修改插件程序且握手信息仍与清单一致时，重新构建后在网页重启该插件即可。手工修改 `plugin.json`（包括挂载点）或增删插件目录后，需重启宿主。通过“插件管理”安装、回滚或卸载时，宿主会自动重新读取对应插件的清单。
+```sh
+cargo build --locked --workspace --bins
+node scripts/package-plugins.mjs --local target/debug target/plugin-local
+```
+
+手工替换已安装的程序且握手信息仍与清单一致时，在网页重启该插件即可。手工修改 `plugin.json`（包括挂载点）或增删插件目录后，需重启宿主。通过“插件管理”安装、回滚或卸载时，宿主会自动重新读取对应插件的清单。
 
 在完成上述二进制构建后运行检查。
 
@@ -252,12 +258,14 @@ node tests/fixtures/media.mjs
 FIXTURE_BIND=0.0.0.0 FIXTURE_PUBLIC_URL=http://本机局域网地址:55321 node tests/fixtures/server.mjs
 ```
 
-对独立空数据库运行 API 验收，服务应允许访问受控的局域网视频源：
+对独立空数据库运行 API 验收。服务应允许访问受控的局域网视频源。将 `TV_TEST_PLUGIN_DIR` 指向适用于宿主平台的两个插件包所在目录，脚本会在初始化后通过管理接口预检并安装缺失的插件。
 
 ```sh
-TV_TEST_URL=http://127.0.0.1:55320 \
-TV_TEST_FIXTURE=http://本机局域网地址:55321/config.json \
+export TV_TEST_URL=http://127.0.0.1:55320
+export TV_TEST_FIXTURE=http://本机局域网地址:55321/config.json
+export TV_TEST_PLUGIN_DIR=target/plugin-local
 node tests/acceptance.mjs prepare
+node tests/acceptance.mjs native-session
 node tests/acceptance.mjs snapshot
 node tests/acceptance.mjs check
 node tests/acceptance.mjs backup

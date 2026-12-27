@@ -108,6 +108,16 @@ pub async fn login(
     password: &str,
     native: bool,
 ) -> Result<(String, User)> {
+    // 保留旧 Rust 调用方使用的飞牛登录入口，网关按实际服务插件标识登记会话。
+    login_for(app, username, password, native.then_some("fntv")).await
+}
+
+pub(crate) async fn login_for(
+    app: &App,
+    username: &str,
+    password: &str,
+    service: Option<&str>,
+) -> Result<(String, User)> {
     let username = username.trim();
     let key = hash(username.to_lowercase());
     {
@@ -135,7 +145,7 @@ pub async fn login(
     .fetch_optional(&app.db)
     .await?;
     let (id, stored) = row.ok_or_else(|| Error::denied("用户名或密码错误"))?;
-    let digest = if native {
+    let digest = if service.is_some() {
         if password.len() != 64 || !password.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::denied("用户名或密码错误"));
         }
@@ -155,7 +165,7 @@ pub async fn login(
     sqlx::query("INSERT INTO auth_sessions VALUES(?,?,?,?)")
         .bind(hash(&raw))
         .bind(&id)
-        .bind(if native { "fntv" } else { "web" })
+        .bind(service.unwrap_or("web"))
         .bind(now() + 30 * 86400)
         .execute(&app.db)
         .await?;

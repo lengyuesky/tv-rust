@@ -53,6 +53,14 @@ fn source(client: &Client, operation: &str, body: Value) -> reqwest::RequestBuil
 async fn process_supports_authenticated_search_detail_playback_and_unload() -> anyhow::Result<()> {
     let manifest: PluginManifest = serde_json::from_str(include_str!("../plugin.json"))?;
     manifest.validate()?;
+    assert!(
+        manifest
+            .source
+            .as_ref()
+            .unwrap()
+            .subscription_hint
+            .is_some()
+    );
     let dir = tempfile::tempdir_in("/tmp")?;
     let socket = dir.path().join("plugin.sock");
     let host = dir.path().join("host.sock");
@@ -110,8 +118,26 @@ async fn process_supports_authenticated_search_detail_playback_and_unload() -> a
         .await?;
     assert_eq!(health["status"], "ready");
 
-    for id in ["alpha", "beta", "alpha"] {
-        let body = json!({"handle": id, "settings":{"api":format!("https://{id}.example/api?key=configured&pg=1")}});
+    let mut content = json!({"cache_time": 1, "api_site": {
+        "alpha": {"plugin":manifest.id, "name":"甲", "api":"https://alpha.example/api?key=configured&pg=1"},
+        "beta": {"name":"乙", "api":"https://beta.example/api?key=configured&pg=1"}
+    }}).to_string();
+    // 外层请求需要容纳转义后的 4 MiB 订阅，解析时按原始文本计算大小。
+    content.push_str(&"\n".repeat(4 * 1024 * 1024 - content.len()));
+    let imported = source(&client, "subscriptions/parse", json!({"content":content}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<ImportResponse>()
+        .await?;
+    assert_eq!(imported.interval_seconds, 300);
+    assert_eq!(imported.sources.len(), 2);
+    for entry in [
+        &imported.sources[0],
+        &imported.sources[1],
+        &imported.sources[0],
+    ] {
+        let body = json!({"handle": entry.key, "settings":entry.fields});
         let loaded = source(&client, "instances/load", body)
             .send()
             .await?

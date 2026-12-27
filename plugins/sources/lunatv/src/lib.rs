@@ -1,6 +1,7 @@
 //! LunaTV 多实例适配器。所有网络访问交给宿主执行，插件负责构造请求并解析元数据。
 
 mod parse;
+mod subscription;
 
 pub use parse::{api_url, parse_work, playlist};
 
@@ -8,7 +9,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::post,
@@ -60,6 +61,10 @@ impl IntoResponse for Error {
 
 pub fn router() -> Router {
     Router::new()
+        .route(
+            "/v1/source/subscriptions/parse",
+            post(subscription::parse).layer(DefaultBodyLimit::max(subscription::WIRE_LIMIT)),
+        )
         .route("/v1/source/instances/load", post(load))
         .route("/v1/source/instances/unload", post(unload))
         .route("/v1/source/search", post(search))
@@ -80,12 +85,7 @@ async fn load(
     {
         return Err(Error::invalid("实例句柄无效"));
     }
-    let source: Instance = serde_json::from_value(request.settings)
-        .map_err(|_| Error::invalid("影视源需要 api 地址和可选的 detail 地址"))?;
-    valid_url(&source.api).map_err(Error::invalid)?;
-    if !source.detail.is_empty() {
-        valid_url(&source.detail).map_err(Error::invalid)?;
-    }
+    let source = Instance::parse(&request.settings)?;
     // 校验成功后原子替换，已在途的请求仍持有对应的配置快照。
     instances
         .write()
@@ -115,6 +115,16 @@ async fn instance(instances: &Instances, handle: &str) -> Result<Arc<Instance>, 
 }
 
 impl Instance {
+    fn parse(settings: &Value) -> Result<Self, Error> {
+        let source = Self::deserialize(settings)
+            .map_err(|_| Error::invalid("影视源需要 api 地址和可选的 detail 地址"))?;
+        valid_url(&source.api).map_err(Error::invalid)?;
+        if !source.detail.is_empty() {
+            valid_url(&source.detail).map_err(Error::invalid)?;
+        }
+        Ok(source)
+    }
+
     async fn request(&self, host: &HostClient, params: &[(&str, &str)]) -> Result<Value, Error> {
         let url = api_url(&self.api, params).map_err(Error::invalid)?;
         host.call_value("network/json", &json!({"url": url}))
