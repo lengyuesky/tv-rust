@@ -195,7 +195,7 @@ cargo build --locked --workspace --bins
 node scripts/package-plugins.mjs --local target/debug target/plugin-packages
 ```
 
-Linux 双架构发布使用 Docker 的 `plugin-binaries` 构建目标。将示例下载前缀换成安装包最终可访问的地址，打包脚本会按各插件清单中的版本生成 `tv-plugin-<id>-<version>.tar.gz`、`index.json` 和 `SHA256SUMS`。仓库中的 `plugins/index.json` 用于校验插件列表，在线目录使用打包时输出的含下载地址、大小和摘要的索引。[插件列表](../plugins/index.json) · [打包脚本](../scripts/package-plugins.mjs)
+Linux 双架构发布使用 Docker 的 `plugin-binaries` 构建目标。打包脚本按各插件清单中的版本生成 `tv-plugin-<id>-<version>.tar.gz` 和 `SHA256SUMS`。离线安装时省略最后的下载前缀。发布在线目录时把示例下载前缀换成安装包最终可访问的地址，脚本会额外生成包含下载地址、大小和摘要的 `index.json`。仓库中的 `plugins/index.json` 用于校验插件列表。[插件列表](../plugins/index.json) · [打包脚本](../scripts/package-plugins.mjs)
 
 ```sh
 docker buildx build --target plugin-binaries --platform linux/amd64 --output type=local,dest=target/plugin-bin/linux-amd64 .

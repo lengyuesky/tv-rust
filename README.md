@@ -76,7 +76,7 @@ docker buildx build --platform linux/arm64 --load -t tv-rust:arm64 .
 
 宿主版本标签必须与 Rust 和网页的版本一致。公开镜像地址为 `ghcr.io/lengyuesky/tv-rust`，Docker 会按主机架构选择 AMD64 或 ARM64。
 
-插件 Release 附带每个插件的双架构安装包、`index.json` 和 `SHA256SUMS`。插件版本取自各自的 Cargo 包和清单。开发构建可从对应 Actions 运行的 `plugin-packages` 下载压缩包，解压后在“本地文件”中分别上传所需的 `.tar.gz`。
+插件 Release 附带每个插件的双架构安装包、`index.json` 和 `SHA256SUMS`。插件版本取自各自的 Cargo 包和清单。开发构建的 `plugin-packages` 产物只包含安装包和校验文件。从对应的 Actions 运行下载并解压后，在“本地文件”中分别上传所需的 `.tar.gz`。
 
 ## 飞牛连接和播放
 

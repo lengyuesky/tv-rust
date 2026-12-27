@@ -64,13 +64,19 @@ if [[ -z "${PLUGIN_PACKAGE_DIR:-}" ]]; then
   exit 0
 fi
 for id in fntv lunatv; do
-  jq -e --arg id "$id" '.plugins[] | select(.id == $id) | .versions[0]' \
-    "$PLUGIN_PACKAGE_DIR/index.json" > "$work/version.json"
-  file=$(jq -er '.url | split("/") | last' "$work/version.json")
-  api plugins/preview --data-binary "@$PLUGIN_PACKAGE_DIR/$file" -H 'Content-Type: application/octet-stream' \
-    | jq -e --arg id "$id" --slurpfile item "$work/version.json" '
-        select(.id == $id and .installed_version == null and .version == $item[0].version
-               and .sha256 == $item[0].sha256 and .size == $item[0].size) | {token}' > "$work/install.json"
+  archives=("$PLUGIN_PACKAGE_DIR"/tv-plugin-"$id"-*.tar.gz)
+  if [[ ${#archives[@]} -ne 1 || ! -f "${archives[0]}" ]]; then
+    echo "插件目录中必须恰好有一个 $id 安装包" >&2
+    exit 1
+  fi
+  file=${archives[0]##*/}
+  size=$(wc -c < "${archives[0]}")
+  sha256=$(awk -v file="$file" 'NF == 2 && $2 == file {print $1}' "$PLUGIN_PACKAGE_DIR/SHA256SUMS")
+  [[ $sha256 =~ ^[0-9a-f]{64}$ ]]
+  api plugins/preview --data-binary "@${archives[0]}" -H 'Content-Type: application/octet-stream' \
+    | jq -e --arg id "$id" --arg file "$file" --arg sha256 "$sha256" --argjson size "$size" '
+        select(.id == $id and .installed_version == null and $file == "tv-plugin-\($id)-\(.version).tar.gz"
+               and .sha256 == $sha256 and .size == $size) | {token}' > "$work/install.json"
   api plugins/install --json "@$work/install.json" | jq -e '.ok'
   api health | jq -e --arg id "$id" '.plugins[$id] == "ready"'
   if [[ "$id" == fntv ]]; then

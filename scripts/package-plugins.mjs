@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// 读取两个原生架构的构建产物，生成独立插件包及对应版本的安装索引。
+// 读取两个架构的构建产物，提供下载前缀时同时生成安装索引。
 // node scripts/package-plugins.mjs --check
 // node scripts/package-plugins.mjs --local target/debug <本机安装包输出目录>
-// node scripts/package-plugins.mjs <含 linux-amd64 和 linux-arm64 的目录> <输出目录> <Release 下载前缀>
+// node scripts/package-plugins.mjs <含 linux-amd64 和 linux-arm64 的目录> <输出目录> [Release 下载前缀]
 import { strict as assert } from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -108,10 +108,15 @@ function packageLocal(plugins, binaries, output) {
   }
 }
 
-function publishIndex(plugins, binaries, output, prefix) {
+function releaseURL(prefix) {
   const base = new URL(prefix.endsWith('/') ? prefix : prefix + '/');
   assert(['https:', 'http:'].includes(base.protocol) && !base.username && !base.password && !base.hash && !base.search,
     'Release 下载前缀无效');
+  return base;
+}
+
+function packageLinux(plugins, binaries, output, prefix) {
+  const base = prefix === undefined ? null : releaseURL(prefix);
   mkdirSync(output, { recursive: true });
   const index = { index: 1, plugins: [] };
   const sums = [];
@@ -120,13 +125,18 @@ function publishIndex(plugins, binaries, output, prefix) {
     const archive = packagePlugin(plugin, (target) => join(binaries, target, 'tv-plugin-' + id));
     const file = 'tv-plugin-' + id + '-' + version + '.tar.gz';
     writeFileSync(join(output, file), archive);
-    const entry = { version, protocol, url: new URL(file, base).href, size: archive.length, sha256: sha256(archive) };
-    index.plugins.push({ id, kind, name, description, versions: [entry] });
-    sums.push(entry.sha256 + '  ' + file);
+    const digest = sha256(archive);
+    sums.push(digest + '  ' + file);
+    if (base) {
+      const entry = { version, protocol, url: new URL(file, base).href, size: archive.length, sha256: digest };
+      index.plugins.push({ id, kind, name, description, versions: [entry] });
+    }
   }
-  const body = JSON.stringify(index, null, 2) + '\n';
-  writeFileSync(join(output, 'index.json'), body);
-  sums.push(sha256(body) + '  index.json');
+  if (base) {
+    const body = JSON.stringify(index, null, 2) + '\n';
+    writeFileSync(join(output, 'index.json'), body);
+    sums.push(sha256(body) + '  index.json');
+  }
   writeFileSync(join(output, 'SHA256SUMS'), sums.join('\n') + '\n');
 }
 
@@ -135,8 +145,8 @@ if (args.length === 1 && args[0] === '--check') {
   checkVersions(manifests());
 } else if (args.length === 3 && args[0] === '--local') {
   packageLocal(manifests(), resolve(args[1]), resolve(args[2]));
-} else if (args.length === 3) {
-  publishIndex(manifests(), resolve(args[0]), resolve(args[1]), args[2]);
+} else if ((args.length === 2 || args.length === 3) && !args[0].startsWith('--')) {
+  packageLinux(manifests(), resolve(args[0]), resolve(args[1]), args[2]);
 } else {
-  throw new Error('请传入 --check、--local <本机程序目录> <输出目录> 或 <双架构程序目录> <输出目录> <Release 下载前缀>');
+  throw new Error('请传入 --check、--local <本机程序目录> <输出目录> 或 <双架构程序目录> <输出目录> [Release 下载前缀]');
 }

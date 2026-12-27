@@ -109,7 +109,7 @@ jobs:
           if-no-files-found: error
 
   plugin-packages:
-    name: 打包双架构插件并生成安装索引
+    name: 打包双架构插件
     needs: plugin-binaries
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -122,10 +122,13 @@ jobs:
         with:
           pattern: linux-*
           path: ${{ runner.temp }}/binaries
-      - name: 生成安装包、索引和校验文件
+      - name: 生成安装包和校验文件，正式发布时生成在线索引
         run: |
-          node scripts/package-plugins.mjs "$RUNNER_TEMP/binaries" "$RUNNER_TEMP/release" \
-            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          args=("$RUNNER_TEMP/binaries" "$RUNNER_TEMP/release")
+          if [[ "$GITHUB_REF" == refs/tags/plugins-v* || ( "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != *-* ) ]]; then
+            args+=("$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME")
+          fi
+          node scripts/package-plugins.mjs "${args[@]}"
           cd "$RUNNER_TEMP/release"
           sha256sum --check SHA256SUMS
           for archive in tv-plugin-*.tar.gz; do tar -tvzf "$archive"; done
