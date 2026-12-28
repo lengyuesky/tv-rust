@@ -123,7 +123,7 @@ async fn harness() -> Harness {
                 }else{([("content-type","image/png")],bytes.as_slice()).into_response()}
             },
             "/picture.png"=>([("content-type","image/png")],&include_bytes!("fixtures/hls-probe/image-prefixed.ts")[..112]).into_response(),
-            "/missing.m3u8"=>StatusCode::NOT_FOUND.into_response(),
+            "/missing.m3u8" | "/missing.mp4"=>StatusCode::NOT_FOUND.into_response(),
             "/gone.m3u8"=>StatusCode::GONE.into_response(),
             "/key.bin"=>include_bytes!("fixtures/hls-probe/key.bin").as_slice().into_response(),
             "/segment-0.ts"=>include_bytes!("fixtures/hls-probe/segment-0.ts").as_slice().into_response(),
@@ -133,6 +133,24 @@ async fn harness() -> Harness {
                 yield Ok::<_,std::io::Error>(bytes::Bytes::from_static(b"later-chunk"));
             })).unwrap(),
             "/api"=>axum::Json(json!({"list":[{"vod_id":99,"vod_name":"原生搜索结果","vod_year":"2026","vod_play_url":""}],"page":"1","pagecount":1})).into_response(),
+            "/native-pages" | "/native-ten" | "/native-short" | "/native-overlap" | "/native-deep"=>{
+                let page = url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
+                    .find(|(key, _)| key == "pg")
+                    .and_then(|(_, value)| value.parse::<usize>().ok()).unwrap_or(1);
+                let (first, last, page_count) = match req.uri().path() {
+                    "/native-ten" => ((page - 1) * 10 + 1, (page * 10).min(129), 13),
+                    "/native-short" => ((page - 1) * 3 + 1, (page * 3).min(25), 9),
+                    // 另一来源在本页和下一页重复提供首批作品。
+                    "/native-overlap" => (page * 10, page * 10 + 1, 2),
+                    "/native-deep" => (page, page, 500),
+                    _ => ((page - 1) * 72 + 1, (page * 72).min(129), 2),
+                };
+                let rows: Vec<_> = (first..=last).map(|id| {
+                    json!({"vod_id":id + 100, "vod_name":format!("分页电影{id:03}"), "vod_year":"2026"})
+                }).collect();
+                axum::Json(json!({"list":rows,"page":page,"pagecount":page_count})).into_response()
+            },
+            "/native-error"=>StatusCode::SERVICE_UNAVAILABLE.into_response(),
             "/noisy-api"=>axum::Json(json!({"list":[
                 {"vod_id":991,"vod_name":"11月19日 26-27赛季NBA常规赛","vod_year":"2026"},
                 {"vod_id":992,"vod_name":"乔安你好","vod_year":"2019"},
@@ -935,8 +953,98 @@ async fn admins_only_subscriptions_support_import_edit_refresh_and_restart() {
             .fetch_one(&restarted.db)
             .await
             .unwrap(),
-        8
+        9
     );
+}
+
+#[tokio::test]
+async fn runner_discovers_the_same_server_and_no_local_nas_directories_after_login() {
+    let h = harness().await;
+    let path = "/v/api/v1/server/info";
+    let mut server_id = String::new();
+    for token in [&h.raw, &h.member_raw] {
+        let (status, response) = request(&h, "GET", path, json!({}), Some(token)).await;
+        assert_eq!(status, 200);
+        assert_eq!(response["data"]["name"], "TV Rust");
+        let id = text(&response["data"], "guid");
+        assert_eq!(id.len(), 32);
+        if !server_id.is_empty() {
+            assert_eq!(id, server_id);
+        }
+        server_id = id;
+    }
+    for (endpoint, expected) in [
+        ("sys/fn", json!({})),
+        ("server/getAppAuthorizedDir", json!([])),
+    ] {
+        let path = format!("/v/api/v1/{endpoint}");
+        assert_eq!(request(&h, "GET", &path, json!({}), None).await.0, 401);
+        let (status, response) = request(&h, "GET", &path, json!({}), Some(&h.member_raw)).await;
+        assert_eq!(status, 200);
+        assert_eq!(response["data"], expected);
+    }
+}
+
+#[tokio::test]
+async fn native_poster_without_login_headers_is_scoped_to_one_image_and_session() {
+    let h = harness().await;
+    let source = catalog::sources(&h.app).await.unwrap().remove(0);
+    sqlx::query("UPDATE films SET poster=? WHERE id=?")
+        .bind(source.api.replace("/api", "/picture.png"))
+        .bind(&h.film)
+        .execute(&h.app.db)
+        .await
+        .unwrap();
+    let (raw, _) = auth::login(&h.app, "member", &hash("password-456"), true)
+        .await
+        .unwrap();
+    let path = format!("/v/api/v1/item/{}", h.film);
+    let (_, item) = request(&h, "GET", &path, json!({}), Some(&raw)).await;
+    let poster = text(&item["data"], "poster");
+    assert!(poster.starts_with(&format!("/tv-poster/{}~", h.film)));
+    assert!(!poster.contains(&raw));
+    assert!(!poster.contains(&hash(&raw)));
+    let image = format!("/v/api/v1/sys/img{poster}?w=320");
+    let by_path = format!("/v/api/v1/sys/img?path={poster}");
+    let plain = format!("/tv-poster/{}", h.film);
+    for url in [&poster, &image, &by_path] {
+        assert_eq!(request(&h, "GET", url, json!({}), None).await.0, 200);
+    }
+    for url in [&plain, &image.replace(&h.film, &h.episode), &path] {
+        assert_eq!(request(&h, "GET", url, json!({}), None).await.0, 401);
+    }
+    assert_eq!(
+        request(&h, "GET", &plain, json!({}), Some(&raw)).await.0,
+        200
+    );
+    assert_eq!(
+        request(&h, "GET", &image, json!({}), Some("invalid"))
+            .await
+            .0,
+        401
+    );
+    access::save_usage(
+        &h.app,
+        &source.subscription_id,
+        &json!({"mode":"admins","user_ids":[]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(request(&h, "GET", &image, json!({}), None).await.0, 403);
+    access::save_usage(
+        &h.app,
+        &source.subscription_id,
+        &json!({"mode":"all","user_ids":[]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        request(&h, "POST", "/v/api/v1/user/logout", json!({}), Some(&raw))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(request(&h, "GET", &image, json!({}), None).await.0, 401);
 }
 
 #[tokio::test]
@@ -1508,8 +1616,372 @@ async fn legacy_removals_are_migrated_once_without_losing_favorites() {
             .fetch_one(&again.db)
             .await
             .unwrap(),
-        8
+        9
     );
+}
+
+#[tokio::test]
+async fn runner_library_watched_sort_and_filter_use_the_current_account() {
+    let h = harness().await;
+    let source = catalog::sources(&h.app).await.unwrap().remove(0);
+    for (id, title, year) in [
+        (10, "Alpha", "2021"),
+        (11, "Bravo", "2012"),
+        (12, "Charlie", "2017"),
+    ] {
+        let film = ingest_vod(
+            &h.app,
+            &source,
+            &json!({
+                "vod_id":id, "vod_name":title, "vod_year":year, "type_name":"电影"
+            }),
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        sqlx::query("UPDATE films SET updated_at=? WHERE id=?")
+            .bind(id)
+            .bind(&film.id)
+            .execute(&h.app.db)
+            .await
+            .unwrap();
+        catalog::favorite(&h.app, &h.other.user.id, &film.id, true)
+            .await
+            .unwrap();
+    }
+    let list = "/v/api/v1/item/list";
+    let watched = "/v/api/v1/item/watched";
+    let member = Some(h.member_raw.as_str());
+    let (_, initial) = request(&h, "POST", list, json!({}), member).await;
+    assert_eq!(initial["data"]["total"], 3);
+    let item = &initial["data"]["list"][0];
+    assert_eq!(item["title"], "Alpha");
+    let item_guid = text(item, "guid");
+    let item_url = format!("/v/api/v1/item/{item_guid}");
+    for method in ["POST", "PUT"] {
+        assert_eq!(
+            request(&h, method, watched, json!({"item_guid":item_guid}), member)
+                .await
+                .0,
+            200
+        );
+    }
+    let (_, detail) = request(&h, "GET", &item_url, json!({}), member).await;
+    assert_eq!(detail["data"]["watched"], 1);
+    assert_eq!(detail["data"]["is_watched"], 1);
+    assert_eq!(detail["data"]["watched_ts"], 0);
+    let (_, other) = request(&h, "GET", &item_url, json!({}), Some(&h.raw)).await;
+    assert_eq!(other["data"]["watched"], 0);
+    for (column, direction, title) in [
+        ("sort_title", "ASC", "Alpha"),
+        ("sort_title", "DESC", "Charlie"),
+        ("release_date", "ASC", "Bravo"),
+        ("release_date", "DESC", "Alpha"),
+        ("create_time", "DESC", "Charlie"),
+    ] {
+        let (_, page) = request(
+            &h,
+            "POST",
+            list,
+            json!({
+                "sort_column":column, "sort_type":direction,"page_size":1,
+            }),
+            member,
+        )
+        .await;
+        assert_eq!(page["data"]["total"], 3);
+        assert_eq!(
+            page["data"]["list"][0]["title"], title,
+            "{column} {direction}"
+        );
+    }
+    for (query, total) in [
+        (json!({"tags":{"is_watched":["1"]}}), 1),
+        (json!({"tags":{"watched":"0"}}), 2),
+        (json!({"is_watched":1}), 1),
+        (json!({"watched":false}), 2),
+        (json!({"tags":{"is_watched":[]}}), 3),
+    ] {
+        let (_, page) = request(&h, "POST", list, query.clone(), member).await;
+        assert_eq!(page["data"]["total"], total, "{query}");
+    }
+    for (method, body, expected) in [
+        ("POST", json!({"guid":item_guid,"is_watched":"0"}), 0),
+        ("POST", json!({"guid":item_guid}), 1),
+        ("DELETE", json!({"item_guid":item_guid}), 0),
+    ] {
+        assert_eq!(request(&h, method, watched, body, member).await.0, 200);
+        let (_, detail) = request(&h, "GET", &item_url, json!({}), member).await;
+        assert_eq!(detail["data"]["is_watched"], expected);
+    }
+    access::save_usage(
+        &h.app,
+        &source.subscription_id,
+        &json!({"mode":"admins","user_ids":[]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        request(&h, "POST", watched, json!({"item_guid":item_guid}), member)
+            .await
+            .0,
+        403
+    );
+}
+
+#[tokio::test]
+async fn runner_watched_episode_does_not_mark_siblings_or_change_progress() {
+    let h = harness().await;
+    let source = catalog::sources(&h.app).await.unwrap().remove(0);
+    let url = catalog::episode(&h.app, &h.episode).await.unwrap().url;
+    let film = ingest_vod(
+        &h.app,
+        &source,
+        &json!({
+            "vod_id":21, "vod_name":"剧场 第二季", "vod_year":"2025", "type_name":"电视剧",
+            "vod_play_from":"line", "vod_play_url": "第1集$".to_owned() + &url + "#第2集$" + &url
+        }),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let token = Some(h.raw.as_str());
+    let path = format!("/v/api/v1/season/list/{}", film.id);
+    let (_, seasons) = request(&h, "GET", &path, json!({}), token).await;
+    let season = &seasons["data"][0];
+    assert_eq!(season["title"], "第 2 季");
+    assert_eq!(season["season_number"], 2);
+    let list = format!("/v/api/v1/episode/list/{}", text(season, "guid"));
+    let (_, rows) = request(&h, "GET", &list, json!({}), token).await;
+    let first = &rows["data"][0];
+    let second = &rows["data"][1];
+    assert_eq!(first["parent_title"], "第 2 季");
+    assert_eq!(first["season_number"], 2);
+    let mark = "/v/api/v1/item/watched";
+    let (wrong, _) = request(
+        &h,
+        "POST",
+        mark,
+        json!({
+            "item_guid":first["guid"],"media_guid":second["media_guid"]
+        }),
+        token,
+    )
+    .await;
+    assert_eq!(wrong, 400);
+    for body in [
+        json!({"item_guid":first["guid"], "lan":"zh-CN"}),
+        json!({"item_guid":first["guid"],"media_guid":first["media_guid"],"watched":1}),
+    ] {
+        let (ok, _) = request(&h, "POST", mark, body, token).await;
+        assert_eq!(ok, 200);
+    }
+    let (_, updated) = request(&h, "GET", &list, json!({}), token).await;
+    assert_eq!(updated["data"][0]["is_watched"], 1);
+    assert_eq!(updated["data"][1]["is_watched"], 0);
+    assert!(
+        catalog::view(&h.app, &h.who.user.id, &film.id, false)
+            .await
+            .unwrap()["progress"]
+            .is_null()
+    );
+    assert_eq!(
+        request(
+            &h,
+            "POST",
+            mark,
+            json!({"media_guid":first["media_guid"],"watched":0}),
+            token
+        )
+        .await
+        .0,
+        200
+    );
+    let (_, updated) = request(&h, "GET", &list, json!({}), token).await;
+    assert_eq!(updated["data"][0]["watched"], 0);
+}
+
+#[tokio::test]
+async fn runner_search_pages_library_summary_and_source_failures() {
+    let h = harness().await;
+    let source = catalog::sources(&h.app).await.unwrap().remove(0);
+    let base = source.api.strip_suffix("/api").unwrap();
+    let update = |first: &str| {
+        json!({"id":source.subscription_id,"name":"订阅一","content":json!({
+        "api_site":{
+            "same.key":{"name":"测试源","api":format!("{base}/{first}")},
+            "broken":{"name":"失效源","api":format!("{base}/native-error")}
+        }
+    }).to_string()})
+    };
+    catalog::import(&h.app, &update("native-ten"))
+        .await
+        .unwrap();
+    let token = Some(h.raw.as_str());
+    let search = "/v/api/v1/search/list?q=分页电影";
+    let mut works = BTreeSet::new();
+    for (page, size, requests) in [(1, 72, 8), (2, 57, 13)] {
+        let (status, result) = request(
+            &h,
+            "GET",
+            &format!("{search}&page={page}&page_size=72"),
+            json!({}),
+            token,
+        )
+        .await;
+        assert_eq!(status, 200, "{result}");
+        let items = result["data"].as_array().unwrap();
+        assert_eq!(items.len(), size);
+        assert_eq!(h.paths.lock().unwrap()["/native-ten"], requests);
+        for item in items {
+            assert!(works.insert(text(item, "guid")));
+        }
+    }
+    assert_eq!(works.len(), 129);
+    // 飞牛的部分成功页不影响普通搜索重试失败的来源。
+    for requests in [14, 15] {
+        catalog::search(&h.app, &h.who.user.id, "分页电影", 1, None)
+            .await
+            .unwrap();
+        assert_eq!(h.paths.lock().unwrap()["/native-ten"], requests);
+    }
+    let (_, none) = request(
+        &h,
+        "GET",
+        "/v/api/v1/search/list?q=无匹配内容",
+        json!({}),
+        token,
+    )
+    .await;
+    assert_eq!(none["data"], json!([]));
+    sqlx::query("INSERT INTO favorites SELECT ?,id,? FROM films WHERE title LIKE '分页电影%'")
+        .bind(&h.who.user.id)
+        .bind(now())
+        .execute(&h.app.db)
+        .await
+        .unwrap();
+    let (_, counts) = request(&h, "GET", "/v/api/v1/mediadb/sum", json!({}), token).await;
+    assert_eq!(counts["data"]["movie"], 129);
+    assert_eq!(counts["data"]["total"], 129);
+    let (_, second) = request(
+        &h,
+        "POST",
+        "/v/api/v1/item/list",
+        json!({"page":2,"page_size":72}),
+        token,
+    )
+    .await;
+    assert_eq!(second["data"]["total"], 129);
+    assert_eq!(second["data"]["list"].as_array().unwrap().len(), 57);
+    catalog::import(&h.app, &update("native-error"))
+        .await
+        .unwrap();
+    for (method, path, body) in [
+        ("GET", search, json!({})),
+        ("POST", "/v/api/v1/item/list", json!({"q":"分页电影"})),
+    ] {
+        let (status, failed) = request(&h, method, path, body, token).await;
+        assert_eq!(status, 503, "{failed}");
+        assert_eq!(failed["code"], 503);
+        assert!(!failed.to_string().contains(base));
+    }
+}
+
+#[tokio::test]
+async fn runner_search_reuses_the_short_first_page_length_without_skipping_works() {
+    let h = harness().await;
+    let source = catalog::sources(&h.app).await.unwrap().remove(0);
+    let base = source.api.strip_suffix("/api").unwrap();
+    let sites = json!({"same.key":{"name":"小页源","api":format!("{base}/native-short")}});
+    let config = json!({
+        "id":source.subscription_id, "name":"订阅一", "content":json!({"api_site":sites}).to_string()
+    });
+    catalog::import(&h.app, &config).await.unwrap();
+    let list = "/v/api/v1/item/list";
+    for (page, first, last, total) in [(1, 1, 24, 73), (2, 25, 25, 25)] {
+        let body = json!({"q":"分页电影","page":page,"page_size":72});
+        let result = runner_post(&h, list, body).await;
+        assert_eq!(result["total"], total);
+        let path = format!("/v/api/v1/search/list?q=分页电影&page={page}&page_size=72");
+        let (status, search) = request(&h, "GET", &path, json!({}), Some(&h.member_raw)).await;
+        assert_eq!(status, 200);
+        assert_eq!(search["data"], result["list"]);
+        let actual: Vec<_> = result["list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| text(item, "title"))
+            .collect();
+        let expected: Vec<_> = (first..=last)
+            .map(|id| format!("分页电影{id:03}"))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+    assert_eq!(h.paths.lock().unwrap()["/native-short"], 9);
+    for body in [
+        json!({"q":"分页电影", "page_size":72, "tags":{"type":["TV"]}}),
+        json!({"q":"无匹配内容", "page_size":72}),
+        json!({"q":"", "page_size":72}),
+    ] {
+        let empty = runner_post(&h, list, body).await;
+        assert_eq!(empty["list"], json!([]));
+        assert_eq!(empty["total"], 0);
+    }
+}
+
+#[tokio::test]
+async fn runner_search_paginates_unique_works_across_sources_and_limits_uncached_pages() {
+    let h = harness().await;
+    let source = catalog::sources(&h.app).await.unwrap().remove(0);
+    let base = source.api.strip_suffix("/api").unwrap();
+    let config = |sites: Value| {
+        json!({
+            "id":source.subscription_id, "name":"订阅一", "content":json!({"api_site":sites}).to_string()
+        })
+    };
+    let sites = json!({
+        "same.key":{"name":"测试源","api":format!("{base}/native-pages")},
+        "overlap":{"name":"重叠源","api":format!("{base}/native-overlap")}
+    });
+    catalog::import(&h.app, &config(sites)).await.unwrap();
+    let token = Some(h.member_raw.as_str());
+    let search = "/v/api/v1/search/list?q=分页电影";
+    for page in 1..=6 {
+        let path = format!("{search}&page={page}&page_size=22");
+        let (status, response) = request(&h, "GET", &path, json!({}), token).await;
+        assert_eq!(status, 200, "{response}");
+        let items = response["data"].as_array().unwrap();
+        let expected: Vec<_> = ((page - 1) * 22 + 1..=(page * 22).min(129))
+            .map(|id| format!("分页电影{id:03}"))
+            .collect();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| text(item, "title"))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let body = json!({"q":"分页电影", "page":page, "page_size":22});
+        let result = runner_post(&h, "/v/api/v1/item/list", body).await;
+        assert_eq!(result["list"], response["data"]);
+        assert_eq!(result["total"], if page <= 3 { 73 } else { 129 });
+        let requests = if page <= 3 { 1 } else { 2 };
+        assert_eq!(h.paths.lock().unwrap()["/native-pages"], requests);
+        assert_eq!(h.paths.lock().unwrap()["/native-overlap"], requests);
+    }
+    let sites = json!({"same.key":{"name":"深页源","api":format!("{base}/native-deep")}});
+    catalog::import(&h.app, &config(sites)).await.unwrap();
+    let path = format!("{search}&page=500&page_size=1");
+    let (status, _) = request(&h, "GET", &path, json!({}), token).await;
+    assert_eq!(status, 400);
+    assert_eq!(h.paths.lock().unwrap()["/native-deep"], 4);
+    let path = format!("{search}&page=5&page_size=1");
+    let (status, response) = request(&h, "GET", &path, json!({}), token).await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["data"][0]["title"], "分页电影005");
+    assert_eq!(h.paths.lock().unwrap()["/native-deep"], 5);
 }
 
 #[tokio::test]
@@ -1883,6 +2355,147 @@ async fn concurrent_progress_and_events_save_without_database_conflicts() {
     .unwrap();
     assert_eq!(first_reports, 1);
 }
+
+#[tokio::test]
+async fn native_progress_restart_without_a_link_survives_quit_and_late_reports() {
+    let h = harness().await;
+    cached_native_media(&h, &h.episode, 1280, 720).await;
+    let record = "/v/api/v1/play/record";
+    let media = json!({"media_guid":h.episode});
+    let info = runner_post(&h, "/v/api/v1/play/info", media.clone()).await;
+    let item = text(&info["item"], "guid");
+    assert!(!item.is_empty());
+    let reset = json!({"item_guid":item, "media_guid":h.episode, "ts":0});
+    let report = |link: &str, ts: u64| json!({"item_guid":item, "media_guid":h.episode, "play_link":link, "ts":ts});
+    for quit_first in [false, true] {
+        let stream = runner_post(&h, "/v/api/v1/stream", media.clone()).await;
+        let link = text(&stream["direct_link_qualities"][0], "url");
+        runner_post(&h, record, report(&link, 42)).await;
+        let old = playback::latest(&h.app, &h.other, &h.episode)
+            .await
+            .unwrap();
+        assert_eq!(old.position, 42.0);
+        if quit_first {
+            runner_post(&h, "/v/api/v1/play/quit", json!({"play_link":link})).await;
+            assert!(playback::get(&h.app, &old.id).await.unwrap().ended);
+        }
+        for _ in 0..2 {
+            runner_post(&h, record, reset.clone()).await;
+        }
+        runner_post(&h, record, report(&link, 87)).await;
+        playback::end_with_snapshot(&h.app, &old, Some((95.0, 120.0)))
+            .await
+            .unwrap();
+        let info = runner_post(&h, "/v/api/v1/play/info", media.clone()).await;
+        assert_eq!(info["ts"], 0);
+        assert_eq!(info["item"]["watched_ts"], 0);
+        let replay = runner_post(&h, "/v/api/v1/stream", media.clone()).await;
+        let fresh = text(&replay["direct_link_qualities"][0], "url");
+        assert_ne!(link, fresh);
+        runner_post(&h, record, report(&fresh, 7)).await;
+        runner_post(&h, record, report(&link, 99)).await;
+        let info = runner_post(&h, "/v/api/v1/play/info", media.clone()).await;
+        assert_eq!(info["ts"], 7);
+    }
+}
+
+#[tokio::test]
+async fn native_progress_restart_with_only_play_play_issues_a_fresh_menu() {
+    let h = harness().await;
+    let episodes = native_hls_fixture(&h, false).await;
+    let media = json!({"media_guid":episodes[0].id});
+    let record = "/v/api/v1/play/record";
+    let play = "/v/api/v1/play/play";
+    let report =
+        |link: &str, ts: u64| json!({"media_guid":episodes[0].id, "play_link":link, "ts":ts});
+    for quit_first in [false, true] {
+        let stream = runner_post(&h, "/v/api/v1/stream", media.clone()).await;
+        let first = text(&runner_post(&h, play, media.clone()).await, "play_link");
+        runner_post(&h, record, report(&first, 42)).await;
+        if quit_first {
+            runner_post(&h, "/v/api/v1/play/quit", json!({"play_link":first})).await;
+        }
+        runner_post(&h, record, json!({"media_guid":episodes[0].id,"ts":0})).await;
+        let mut replay = media.clone();
+        if quit_first {
+            // 上次播放器的清单重试和末次进度可能迟于清零、早于下一次显式起播。
+            request(&h, "GET", &first, json!({}), Some(&h.member_raw)).await;
+            runner_post(&h, record, report(&first, 97)).await;
+            let view = catalog::view(&h.app, &h.other.user.id, &episodes[0].film_id, false)
+                .await
+                .unwrap();
+            assert_eq!(view["progress"]["position"], 0.0);
+            assert!(
+                playback::latest(&h.app, &h.other, &episodes[0].id)
+                    .await
+                    .is_err()
+            );
+            replay["bitrate"] = stream["video_stream"]["bps"].clone();
+        }
+        let fresh = text(&runner_post(&h, play, replay.clone()).await, "play_link");
+        assert!(fresh.starts_with("/v/native-menu/"));
+        assert_ne!(
+            first.rsplit_once('/').unwrap().0,
+            fresh.rsplit_once('/').unwrap().0
+        );
+        assert_eq!(runner_post(&h, play, replay).await["play_link"], fresh);
+        runner_post(&h, record, report(&fresh, 7)).await;
+        runner_post(&h, record, report(&first, 97)).await;
+        runner_post(&h, "/v/api/v1/play/quit", json!({"play_link":first})).await;
+        let current = playback::latest(&h.app, &h.other, &episodes[0].id)
+            .await
+            .unwrap();
+        assert_eq!(current.position, 7.0);
+        assert_eq!(current.reports, 1);
+        assert_eq!(
+            runner_post(&h, "/v/api/v1/play/info", media.clone()).await["ts"],
+            7
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_progress_restart_targets_only_the_requested_account_source_and_episode() {
+    let h = harness().await;
+    let (target, alternate) = native_direct_fallback_fixture(&h).await;
+    let sibling = catalog::episodes(&h.app, &target.film_id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_ne!(sibling.id, target.id);
+    let records = [
+        (&h.other.user.id, &target, 42.0),
+        (&h.other.user.id, &alternate, 33.0),
+        (&h.who.user.id, &target, 24.0),
+    ];
+    for (user, episode, position) in records {
+        sqlx::query("INSERT INTO progress VALUES(?,?,?,?,120,0,?)")
+            .bind(user)
+            .bind(&episode.film_id)
+            .bind(&episode.id)
+            .bind(position)
+            .bind(now())
+            .execute(&h.app.db)
+            .await
+            .unwrap();
+    }
+    for episode in [&sibling, &target] {
+        let reset = json!({"item_guid":episode.film_id, "media_guid":episode.id, "ts":0});
+        runner_post(&h, "/v/api/v1/play/record", reset).await;
+        for (user, saved, position) in records {
+            let view = catalog::view(&h.app, user, &saved.film_id, false)
+                .await
+                .unwrap();
+            let changed = *user == h.other.user.id && episode.id == saved.id;
+            assert_eq!(view["progress"]["episode_id"], saved.id);
+            assert_eq!(
+                view["progress"]["position"],
+                if changed { 0.0 } else { position }
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn native_progress_rejects_a_conflicting_play_link() {
     let h = harness().await;
@@ -6221,6 +6834,14 @@ async fn native_forbidden_proxy_auto_switch_resumes_only_newer_same_episode_prog
         let h = harness().await;
         let (original, target) = native_direct_fallback_fixture(&h).await;
         playback::set_forbidden(&h.app, true).await.unwrap();
+        // 续播矩阵固定使用已识别的加密来源，避免提示文案取决于实时清单预检耗时。
+        sqlx::query(
+            "UPDATE episodes SET probe=json_set(probe,'$.encrypted',json('true')) WHERE id=?",
+        )
+        .bind(&original.id)
+        .execute(&h.app.db)
+        .await
+        .unwrap();
         let mut info: Value = serde_json::from_str(&target.probe).unwrap();
         info["duration"] = json!(duration);
         sqlx::query("UPDATE episodes SET probe=? WHERE id=?")
@@ -8093,6 +8714,57 @@ async fn native_hls_runner_1131_delivers_only_the_selected_blocked_source() {
 }
 
 #[tokio::test]
+async fn native_progress_restart_on_switched_hls_allows_runner_to_return_to_original() {
+    let h = harness().await;
+    let (other, original) = runner_fixture(&h).await;
+    let stream = runner_post(&h, "/v/api/v1/stream", json!({"media_guid":original.id})).await;
+    let original_code = &stream["video_stream"]["bps"];
+    let other_code = &stream["qualities"][1]["bitrate"];
+    assert_ne!(original_code, other_code);
+    let range = format!(
+        "/v/api/v1/media/range/{}?playlink=12345678-1234-1234-1234-123456789abc",
+        original.id
+    );
+    let cached = runner_segments(&h, &range).await;
+    runner_read_segment(&h, &cached[0]).await;
+
+    let play = "/v/api/v1/play/play";
+    let record = "/v/api/v1/play/record";
+    let selection = json!({"media_guid":original.id,"bitrate":other_code});
+    let switched = runner_post(&h, play, selection).await;
+    assert_eq!(switched["media_guid"], other.id);
+    let old = text(&switched, "play_link");
+    let report = |link: &str, ts: u64| {
+        json!({
+            "media_guid":other.id, "play_link":link, "bitrate":other_code, "ts":ts
+        })
+    };
+    runner_post(&h, record, report(&old, 20)).await;
+    runner_post(&h, record, json!({"media_guid":other.id,"ts":0})).await;
+    let replay = runner_post(&h, play, json!({"media_guid":other.id})).await;
+    let link = text(&replay, "play_link");
+    assert_ne!(link, old);
+    let fresh = runner_segments(&h, &link).await;
+    runner_read_segment(&h, &fresh[0]).await;
+    runner_post(&h, record, report(&link, 7)).await;
+
+    // Runner 按当前备用线路链接上报原画选择码，退出后直接回读缓存分片。
+    let back = json!({"media_guid":original.id,"play_link":link,"bitrate":original_code,"ts":8});
+    runner_post(&h, record, back).await;
+    let quit = json!({"media_guid":other.id,"play_link":link});
+    runner_post(&h, "/v/api/v1/play/quit", quit).await;
+    runner_read_segment(&h, &cached[1]).await;
+    let active = playback::latest(&h.app, &h.other, &original.id)
+        .await
+        .unwrap();
+    assert_eq!(active.mode, "proxy");
+    let view = catalog::view(&h.app, &h.other.user.id, &other.film_id, false)
+        .await
+        .unwrap();
+    assert_eq!(view["progress"]["position"], 7.0);
+}
+
+#[tokio::test]
 async fn native_hls_runner_returns_to_original_using_a_cached_segment() {
     let h = harness().await;
     let (other, original) = runner_fixture(&h).await;
@@ -8431,6 +9103,90 @@ async fn native_hls_runner_replays_after_a_cached_read_and_authenticated_zero_re
         5.0
     );
     runner_read_segment(&h, &cached[0]).await;
+}
+
+#[tokio::test]
+async fn native_hls_runner_switches_to_mp4_through_the_same_relative_menu() {
+    let h = harness().await;
+    let eps = native_hls_fixture(&h, false).await;
+    let mp4 = catalog::episode(&h.app, &h.episode).await.unwrap();
+    sqlx::query("UPDATE episodes SET url=? WHERE id=?")
+        .bind(&mp4.url)
+        .bind(&eps[1].id)
+        .execute(&h.app.db)
+        .await
+        .unwrap();
+    cached_native_media(&h, &eps[1].id, 1920, 1080).await;
+
+    let start = json!({"media_guid":eps[0].id});
+    let stream = runner_post(&h, "/v/api/v1/stream", start.clone()).await;
+    assert_eq!(stream["playback_mode"], "proxy");
+    let original = runner_post(&h, "/v/api/v1/play/play", start).await;
+    assert_eq!(original["wrapper"], "HLS");
+    let hls_link = text(&original, "play_link");
+    let menu = hls_link.strip_suffix("/stream.m3u8").unwrap();
+    assert!(menu.starts_with("/v/native-menu/"));
+    let sdk = "12345678-1234-1234-1234-123456789abc";
+    let range = format!("/v/api/v1/media/range/{}?playlink={sdk}", eps[0].id);
+    let segments = runner_segments(&h, &range).await;
+    runner_read_segment(&h, &segments[0]).await;
+
+    let target = stream["qualities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|quality| quality["bitrate"] != stream["video_stream"]["bps"])
+        .unwrap();
+    let switched = runner_post(
+        &h,
+        "/v/api/v1/play/play",
+        json!({"media_guid":eps[0].id, "bitrate":target["bitrate"], "startTimestamp":12}),
+    )
+    .await;
+    assert_eq!(switched["wrapper"], "MP4");
+    assert_eq!(switched["media_guid"], eps[1].id);
+    let link = text(&switched, "play_link");
+    assert_eq!(link.rsplit_once('/').unwrap().0, menu);
+    assert!(link.ends_with(".mp4"));
+    let response = router(h.app.clone(), "/nonexistent")
+        .oneshot(
+            Request::builder()
+                .uri(&link)
+                .header("host", "127.0.0.1:3000")
+                .header("authorization", format!("Bearer {}", h.member_raw))
+                .header("range", "bytes=2-5")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers()["content-range"], "bytes 2-5/8");
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "2345"
+    );
+    runner_post(
+        &h,
+        "/v/api/v1/play/quit",
+        json!({"media_guid":eps[0].id,"play_link":sdk}),
+    )
+    .await;
+    runner_post(
+        &h,
+        "/v/api/v1/play/record",
+        json!({"media_guid":eps[1].id,"play_link":link,"bitrate":target["bitrate"],"ts":20}),
+    )
+    .await;
+    let active = playback::latest(&h.app, &h.other, &eps[1].id)
+        .await
+        .unwrap();
+    assert_eq!(active.position, 20.0);
+    let view = catalog::view(&h.app, &h.other.user.id, &eps[1].film_id, false)
+        .await
+        .unwrap();
+    assert_eq!(view["progress"]["episode_id"], eps[1].id);
+    assert_eq!(view["progress"]["position"], 20.0);
 }
 
 #[tokio::test]
@@ -9162,4 +9918,577 @@ async fn source_switch_matches_movie_quality_labels_and_episode_suffixes_without
         .unwrap();
         assert_eq!(hint["matched"], should_match, "剧集用例 {vod_id}: {hint}");
     }
+}
+
+#[tokio::test]
+async fn native_allowed_proxy_recovers_a_missing_mp4_on_first_prepare() {
+    let h = harness().await;
+    let source = catalog::sources(&h.app).await.unwrap().remove(0);
+    let base = url::Url::parse(&source.api).unwrap();
+    let missing = base.join("/missing.mp4").unwrap();
+    let clear = base.join("/clear.m3u8").unwrap();
+    let film = ingest_vod(
+        &h.app,
+        &source,
+        &json!({
+            "vod_id": 9401, "vod_name": "断线备选", "vod_year": "2026", "type_name": "电影",
+            "vod_play_from": "主线$$$备用",
+            "vod_play_url": format!("正片${missing}$$$正片${clear}")
+        }),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let eps = catalog::episodes(&h.app, &film.id).await.unwrap();
+    let (_, detail) = request(
+        &h,
+        "GET",
+        &format!("/v/api/v1/item/{}", film.id),
+        json!({}),
+        Some(&h.member_raw),
+    )
+    .await;
+    assert_eq!(detail["data"]["media_guid"], eps[0].id);
+    let item = &detail["data"]["play_item_guid"];
+    let prepare = json!({"item_guid":item,"media_guid":eps[0].id});
+    let info = runner_post(&h, "/v/api/v1/play/info", prepare.clone()).await;
+    assert_eq!(&info["guid"], item);
+    assert_eq!(info["media_guid"], eps[1].id);
+    assert_eq!(h.paths.lock().unwrap()["/missing.mp4"], 1);
+    assert!(h.paths.lock().unwrap().contains_key("/clear-segment.ts"));
+    let stream = runner_post(
+        &h,
+        "/v/api/v1/stream",
+        json!({"item_guid":item,"media_guid":info["media_guid"]}),
+    )
+    .await;
+    assert_eq!(stream["file_stream"]["guid"], eps[1].id);
+    assert_eq!(stream["playback_mode"], "proxy");
+    assert!(text(&stream, "playback_notice").contains("媒体地址已失效"));
+    let range = format!("/v/api/v1/media/range/{}", eps[1].id);
+    let segments = runner_segments(&h, &range).await;
+    runner_read_segment(&h, &segments[0]).await;
+    let retry = runner_post(&h, "/v/api/v1/stream", prepare).await;
+    assert_eq!(retry["file_stream"]["guid"], eps[1].id);
+    assert!(playback::start(&h.app, &h.other, &eps[0].id).await.is_err());
+}
+
+#[tokio::test]
+async fn native_allowed_proxy_uses_only_authorized_same_episode_encrypted_hls() {
+    let h = harness().await;
+    let (original, target) = native_direct_fallback_fixture(&h).await;
+    let base = url::Url::parse(&original.url).unwrap();
+    let missing = base.join("/missing.mp4").unwrap();
+    sqlx::query("UPDATE episodes SET url=?,probe='',probed_at=0 WHERE id=?")
+        .bind(missing.as_str())
+        .bind(&original.id)
+        .execute(&h.app.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE episodes SET active=0,url=?,probe='',probed_at=0 WHERE id=?")
+        .bind(&original.url)
+        .bind(&target.id)
+        .execute(&h.app.db)
+        .await
+        .unwrap();
+    let start = json!({"media_guid":original.id});
+    let (status, error) = runner_request(&h, "/v/api/v1/play/info", start.clone()).await;
+    assert_eq!(status, 400, "其他集和受限订阅不能参与回退");
+    assert!(text(&error, "msg").contains("媒体地址已失效"));
+    assert!(!h.paths.lock().unwrap().contains_key("/clear.m3u8"));
+    sqlx::query("UPDATE episodes SET active=1 WHERE id=?")
+        .bind(&target.id)
+        .execute(&h.app.db)
+        .await
+        .unwrap();
+    let info = runner_post(&h, "/v/api/v1/play/info", start).await;
+    assert_eq!(info["media_guid"], target.id);
+    assert_eq!(info["item"]["episode_number"], 5);
+    let stream = runner_post(&h, "/v/api/v1/stream", json!({"media_guid":target.id})).await;
+    assert_eq!(stream["playback_mode"], "proxy");
+    assert_eq!(stream["file_stream"]["guid"], target.id);
+    assert!(!stream.to_string().contains("受限直链源"));
+    let segments = runner_segments(&h, &format!("/v/api/v1/media/range/{}", target.id)).await;
+    runner_read_segment(&h, &segments[0]).await;
+}
+
+#[tokio::test]
+async fn native_directory_fills_only_unique_numbered_gaps_from_another_line() {
+    let h = harness().await;
+    let source = catalog::sources(&h.app).await.unwrap().remove(0);
+    let video = catalog::episode(&h.app, &h.episode).await.unwrap().url;
+    let film = ingest_vod(
+        &h.app,
+        &source,
+        &json!({
+            "vod_id": 9402, "vod_name": "双线", "vod_year": "2026", "type_name": "电视剧",
+            "vod_play_from": "主线$$$备用",
+            "vod_play_url": format!(
+                "第01集${video}#第03集${video}$$$第一集${video}#第二集${video}#第三集${video}#第04集${video}#第四集${video}#花絮${video}"
+            )
+        }),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let eps = catalog::episodes(&h.app, &film.id).await.unwrap();
+    for episode in &eps {
+        cached_native_media(&h, &episode.id, 1280, 720).await;
+    }
+    let (_, seasons) = request(
+        &h,
+        "GET",
+        &format!("/v/api/v1/season/list/{}", film.id),
+        json!({}),
+        Some(&h.member_raw),
+    )
+    .await;
+    assert_eq!(seasons["data"][0]["number_of_episodes"], 3);
+    let season = text(&seasons["data"][0], "guid");
+    let (_, list) = request(
+        &h,
+        "GET",
+        &format!("/v/api/v1/episode/list/{season}"),
+        json!({}),
+        Some(&h.member_raw),
+    )
+    .await;
+    let rows = list["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (index, expected) in [&eps[0], &eps[3], &eps[1]].into_iter().enumerate() {
+        assert_eq!(rows[index]["episode_number"], index + 1);
+        assert_eq!(rows[index]["media_guid"], expected.id);
+    }
+    let directory = runner_post(&h, "/v/api/v1/item/list", json!({"ancestor_guid":season})).await;
+    assert_eq!(directory["list"], list["data"]);
+    runner_post(&h, "/v/api/v1/stream", json!({"media_guid":eps[0].id})).await;
+    let next = &rows[1]["play_item_guid"];
+    let info = runner_post(&h, "/v/api/v1/play/info", json!({"item_guid":next})).await;
+    assert_eq!(&info["guid"], next);
+    assert_eq!(info["media_guid"], eps[3].id);
+    let stream = runner_post(
+        &h,
+        "/v/api/v1/stream",
+        json!({"item_guid":next, "media_guid":info["media_guid"]}),
+    )
+    .await;
+    assert_eq!(stream["file_stream"]["guid"], eps[3].id);
+}
+
+#[tokio::test]
+async fn native_fallback_rejects_ambiguous_original_episode_numbers() {
+    let h = harness().await;
+    let source = catalog::sources(&h.app).await.unwrap().remove(0);
+    let base = url::Url::parse(&source.api).unwrap();
+    let missing = base.join("/missing.mp4").unwrap();
+    let clear = base.join("/clear.m3u8").unwrap();
+    let film = ingest_vod(
+        &h.app,
+        &source,
+        &json!({
+            "vod_id": 9403, "vod_name": "重复集号", "vod_year": "2026", "type_name": "电视剧",
+            "vod_play_from": "主线$$$备用",
+            "vod_play_url": format!("第01集${missing}#第一集${clear}$$$第1集${clear}?backup=1")
+        }),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let eps = catalog::episodes(&h.app, &film.id).await.unwrap();
+    let start = json!({"item_guid":eps[0].id, "media_guid":eps[0].id});
+    for path in ["/v/api/v1/play/info", "/v/api/v1/stream"] {
+        let (status, error) = runner_request(&h, path, start.clone()).await;
+        assert_eq!(status, 400, "{error}");
+        assert!(text(&error, "msg").contains("媒体地址已失效"));
+    }
+    assert!(!h.paths.lock().unwrap().contains_key("/clear.m3u8"));
+    let explicit = runner_post(&h, "/v/api/v1/play/info", json!({"item_guid":eps[1].id})).await;
+    assert_eq!(explicit["guid"], eps[1].id);
+    assert_eq!(explicit["media_guid"], eps[1].id);
+}
+
+#[tokio::test]
+async fn native_mismatched_item_rejects_selection_before_switching_session() {
+    let h = harness().await;
+    let (original, target) = native_direct_fallback_fixture(&h).await;
+    let other = catalog::episodes(&h.app, &original.film_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let start = json!({"media_guid":original.id});
+    let stream = runner_post(&h, "/v/api/v1/stream", start.clone()).await;
+    let active = playback::latest(&h.app, &h.other, &original.id)
+        .await
+        .unwrap();
+    let code = stream["qualities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|quality| quality["bitrate"] != stream["video_stream"]["bps"])
+        .unwrap()["bitrate"]
+        .clone();
+    let mut selection = json!({"media_guid":original.id,"item_guid":other.id,"bitrate":code});
+    for path in ["/v/api/v1/stream", "/v/api/v1/play/play"] {
+        let (status, error) = runner_request(&h, path, selection.clone()).await;
+        assert_eq!(status, 400, "{error}");
+        assert!(text(&error, "msg").contains("单集不匹配"));
+        let current = playback::latest(&h.app, &h.other, &original.id)
+            .await
+            .unwrap();
+        assert_eq!(current.id, active.id);
+        assert!(
+            playback::latest(&h.app, &h.other, &target.id)
+                .await
+                .is_err()
+        );
+    }
+    let original_link = runner_post(&h, "/v/api/v1/play/play", start).await;
+    assert!(text(&original_link, "play_link").ends_with("/stream.m3u8"));
+    selection["item_guid"] = json!(original.id);
+    let switched = runner_post(&h, "/v/api/v1/play/play", selection).await;
+    assert_eq!(switched["media_guid"], target.id);
+    assert_play_termination(&h, &active.id, "superseded").await;
+}
+
+#[tokio::test]
+async fn native_runner_mp4_starts_first_when_an_equal_quality_hls_sorts_before_it() {
+    let h = harness().await;
+    let mut lines = native_hls_fixture(&h, false).await;
+    // 同画质、同来源按 ID 排序，让 MP4 稳定落在原生画质菜单的第二项。
+    lines.sort_by(|a, b| a.id.cmp(&b.id));
+    let (hls, mp4) = (&lines[0], &lines[1]);
+    let file = catalog::episode(&h.app, &h.episode).await.unwrap();
+    sqlx::query("UPDATE episodes SET url=? WHERE id=?")
+        .bind(&file.url)
+        .bind(&mp4.id)
+        .execute(&h.app.db)
+        .await
+        .unwrap();
+    cached_native_media(&h, &mp4.id, 1280, 720).await;
+
+    let start = json!({"media_guid":mp4.id});
+    let info = runner_post(&h, "/v/api/v1/play/info", start.clone()).await;
+    assert_eq!(info["media_guid"], mp4.id);
+    let stream = runner_post(&h, "/v/api/v1/stream", start).await;
+    let direct = &stream["direct_link_qualities"];
+    let qualities = &stream["qualities"];
+    assert_eq!(stream["direct_link_quality_index"], 0);
+    assert_eq!(direct[0]["is_m3u8"], false);
+    assert_eq!(direct[1]["is_m3u8"], true);
+    assert_eq!(direct[0]["bitrate"], qualities[1]["bitrate"]);
+    assert_eq!(direct[1]["bitrate"], qualities[0]["bitrate"]);
+    assert_eq!(stream["video_stream"]["bps"], direct[0]["bitrate"]);
+
+    // Runner 起播直接读取首项，不能因此触发换源。
+    let initial = playback::latest(&h.app, &h.other, &mp4.id).await.unwrap();
+    let first = url::Url::parse(&text(&direct[0], "url")).unwrap();
+    let response = router(h.app.clone(), "/nonexistent")
+        .oneshot(
+            Request::builder()
+                .uri(first.path())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(response.headers()["location"].to_str().unwrap(), file.url);
+    assert!(!playback::get(&h.app, &initial.id).await.unwrap().ended);
+
+    let switched = runner_post(
+        &h,
+        "/v/api/v1/stream/directLink",
+        json!({"media_guid":mp4.id,"direct_link_quality_index":1}),
+    )
+    .await;
+    assert_eq!(switched["file_stream"]["guid"], hls.id);
+    let restored = runner_post(
+        &h,
+        "/v/api/v1/play/play",
+        json!({"media_guid":hls.id,"bitrate":qualities[1]["bitrate"]}),
+    )
+    .await;
+    assert_eq!(restored["media_guid"], mp4.id);
+    assert_eq!(restored["play_link"], direct[0]["url"]);
+
+    // 旧版 MP4 菜单按画质顺序签发，升级前的序号 0 仍指向 HLS。
+    sqlx::query("UPDATE fntv_playback_menus SET choices=json_remove(choices,'$[1].direct_first')")
+        .execute(&h.app.db)
+        .await
+        .unwrap();
+    let legacy = runner_post(
+        &h,
+        "/v/api/v1/stream/directLink",
+        json!({"media_guid":mp4.id,"direct_link_quality_index":0}),
+    )
+    .await;
+    assert_eq!(legacy["file_stream"]["guid"], hls.id);
+}
+
+#[tokio::test]
+async fn native_direct_indices_follow_the_issued_menu_after_proxy_policy_changes() {
+    let h = harness().await;
+    let (mp4, hls) = native_direct_fallback_fixture(&h).await;
+    let file = catalog::episode(&h.app, &h.episode).await.unwrap();
+    sqlx::query("UPDATE episodes SET url=? WHERE id=?")
+        .bind(file.url)
+        .bind(&mp4.id)
+        .execute(&h.app.db)
+        .await
+        .unwrap();
+    cached_native_media(&h, &mp4.id, 1920, 1080).await;
+    playback::set_forbidden(&h.app, true).await.unwrap();
+    let issued = runner_post(&h, "/v/api/v1/stream", json!({"media_guid":hls.id})).await;
+    let direct = &issued["direct_link_qualities"];
+    assert_eq!(direct[0]["is_m3u8"], true);
+    assert_eq!(direct[1]["is_m3u8"], false);
+    assert_eq!(issued["qualities"][0]["bitrate"], direct[1]["bitrate"]);
+
+    playback::set_forbidden(&h.app, false).await.unwrap();
+    let path = "/v/api/v1/stream/directLink";
+    let select_mp4 = json!({"media_guid":hls.id,"direct_link_quality_index":1});
+    let selected = runner_post(&h, path, select_mp4.clone()).await;
+    assert_eq!(selected["file_stream"]["guid"], mp4.id);
+    assert_eq!(selected["direct_link_quality_index"], 1);
+    assert_eq!(selected["video_stream"]["bps"], direct[1]["bitrate"]);
+    let restored = runner_post(
+        &h,
+        path,
+        json!({"media_guid":mp4.id,"direct_link_quality_index":0}),
+    )
+    .await;
+    assert_eq!(restored["file_stream"]["guid"], hls.id);
+    assert_eq!(restored["playback_mode"], "proxy");
+
+    // 升级前的菜单没有置顶快照，仍可按原策略解析。
+    playback::set_forbidden(&h.app, true).await.unwrap();
+    sqlx::query("UPDATE fntv_playback_menus SET choices=json_remove(choices,'$[1].direct_first')")
+        .execute(&h.app.db)
+        .await
+        .unwrap();
+    let legacy = runner_post(&h, path, select_mp4).await;
+    assert_eq!(legacy["file_stream"]["guid"], mp4.id);
+}
+
+#[test]
+fn lunatv_blank_labels_keep_playlist_identity_and_do_not_imply_a_tv_series() {
+    let mut row = json!({
+        "vod_id":9404, "vod_name":"双版本电影", "type_name":"电影",
+        "vod_play_url":"$https://example.com/one.mp4#  $https://example.com/two.mp4"
+    });
+    let playlist = tv_plugin_lunatv::playlist(&row);
+    assert_eq!(playlist[0].2, "第 1 集");
+    assert_eq!(playlist[1].2, "第 2 集");
+    let parse = |row: &Value| tv_plugin_lunatv::parse_work("https://example.com", "", row).unwrap();
+    let movie = parse(&row);
+    assert_eq!(movie.kind, "Movie");
+    let episode = &movie.lines[0].episodes[0];
+    assert_eq!(episode.title, playlist[0].2);
+    assert_eq!(episode.display_title(), "未命名条目 1");
+    row["vod_play_url"] =
+        json!("第 1 集$https://example.com/one.mp4#  $https://example.com/two.mp4");
+    let series = parse(&row);
+    assert_eq!(series.kind, "TV");
+    let real = &series.lines[0].episodes[0];
+    assert_eq!(real.display_title(), "第 1 集");
+    assert!(json!(real).get("display_title").is_none());
+}
+
+#[tokio::test]
+async fn lunatv_blank_labels_preserve_old_progress_without_matching_numbered_lines() {
+    let h = harness().await;
+    let source = catalog::sources(&h.app).await.unwrap().remove(0);
+    let base = url::Url::parse(&source.api).unwrap();
+    let missing = base.join("/missing.mp4").unwrap();
+    let video = catalog::episode(&h.app, &h.episode).await.unwrap().url;
+    let row = json!({
+        "vod_id":9405, "vod_name":"未标集号", "vod_year":"2026", "type_name":"电视剧",
+        "vod_play_from":"未标注$$$实标$$$备用",
+        "vod_play_url":format!("${missing}#  ${video}$$$第 1 集${video}$$$第一集${video}")
+    });
+    let mut work = tv_plugin_lunatv::parse_work(&source.api, "", &row).unwrap();
+    let mut old_wire = json!(work);
+    for ep in old_wire["lines"][0]["episodes"].as_array_mut().unwrap() {
+        ep.as_object_mut().unwrap().remove("display_title");
+    }
+    let old_work = serde_json::from_value(old_wire).unwrap();
+    let film = catalog::ingest_work(&h.app, &source, &old_work, true)
+        .await
+        .unwrap();
+    let old = catalog::episodes(&h.app, &film.id).await.unwrap();
+    assert_eq!(old[0].title, "第 1 集");
+    assert_eq!(old[1].title, "第 2 集");
+    sqlx::query("INSERT INTO progress VALUES(?,?,?,23,120,0,?)")
+        .bind(&h.other.user.id)
+        .bind(&film.id)
+        .bind(&old[1].id)
+        .bind(now())
+        .execute(&h.app.db)
+        .await
+        .unwrap();
+    cached_native_media(&h, &old[1].id, 1280, 720).await;
+    // 首条走静态更新，第二条命中有效的动态取链缓存。
+    sqlx::query("UPDATE episodes SET url_expires_at=? WHERE id=?")
+        .bind(now() + 3600)
+        .bind(&old[1].id)
+        .execute(&h.app.db)
+        .await
+        .unwrap();
+    work.lines[0].episodes[1].playback_url = None;
+    catalog::ingest_work(&h.app, &source, &work, true)
+        .await
+        .unwrap();
+    let fresh = catalog::episodes(&h.app, &film.id).await.unwrap();
+    assert_eq!(fresh.len(), old.len());
+    for (before, after) in old.iter().zip(&fresh) {
+        assert_eq!(before.id, after.id);
+    }
+    assert_eq!(fresh[0].title, "未命名条目 1");
+    assert_eq!(fresh[1].title, "未命名条目 2");
+    assert_eq!(fresh[1].url, video);
+    assert_eq!(fresh[2].title, "第 1 集");
+    let prepare = "/v/api/v1/play/info";
+    let resumed = runner_post(&h, prepare, json!({"media_guid":old[1].id})).await;
+    assert_eq!(resumed["ts"], 23);
+    assert_eq!(resumed["guid"], old[1].id);
+    let (status, error) = runner_request(&h, prepare, json!({"media_guid":old[0].id})).await;
+    assert_eq!(status, 400, "{error}");
+    assert!(text(&error, "msg").contains("媒体地址已失效"));
+    for (from, line, expected) in [(0, "实标", false), (2, "未标注", false), (2, "备用", true)]
+    {
+        let hint = catalog::switch_episode_hint(
+            &h.app,
+            &h.other.user.id,
+            &film.id,
+            &film.id,
+            &fresh[from].id,
+            Some(line),
+            0.0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hint["matched"], expected, "{hint}");
+    }
+}
+
+#[tokio::test]
+async fn native_menu_hls_switch_skips_revoked_alternative_and_keeps_selector_codes() {
+    let h = harness().await;
+    let (original, target) = native_direct_fallback_fixture(&h).await;
+    let hidden = catalog::sources(&h.app)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|source| source.name == "受限直链源")
+        .unwrap();
+    access::save_usage(&h.app, &hidden.subscription_id, &json!({"mode":"all"}))
+        .await
+        .unwrap();
+    let path = "/v/api/v1/stream";
+    let issued = runner_post(&h, path, json!({"media_guid":original.id})).await;
+    let choices = issued["qualities"].as_array().unwrap();
+    assert_eq!(choices.len(), 3);
+    assert_eq!(choices[1]["resolution"], hidden.name);
+    assert_eq!(choices[2]["resolution"], "可直链测试源");
+    let active = playback::latest(&h.app, &h.other, &original.id)
+        .await
+        .unwrap();
+    access::save_usage(&h.app, &hidden.subscription_id, &json!({"mode":"admins"}))
+        .await
+        .unwrap();
+    let select =
+        |index: usize| json!({"media_guid":original.id,"bitrate":choices[index]["bitrate"]});
+    assert_eq!(runner_request(&h, path, select(1)).await.0, 403);
+    assert!(!playback::get(&h.app, &active.id).await.unwrap().ended);
+    let switched = runner_post(&h, path, select(2)).await;
+    assert_eq!(switched["file_stream"]["guid"], target.id);
+    assert_eq!(switched["qualities"], json!([choices[0], choices[2]]));
+    assert_eq!(switched["video_stream"]["bps"], choices[2]["bitrate"]);
+    assert!(!switched.to_string().contains(&hidden.name));
+    let restored = runner_post(&h, path, select(0)).await;
+    assert_eq!(restored["file_stream"]["guid"], original.id);
+    assert_eq!(restored["qualities"], switched["qualities"]);
+}
+
+#[tokio::test]
+async fn native_menu_strm_keeps_old_session_when_a_direct_index_would_move() {
+    let h = harness().await;
+    let source = catalog::sources(&h.app).await.unwrap().remove(0);
+    let video = catalog::episode(&h.app, &h.episode).await.unwrap().url;
+    let film = ingest_vod(
+        &h.app,
+        &source,
+        &json!({
+            "vod_id":9406,"vod_name":"旧菜单顺序","vod_year":"2026","type_name":"电影",
+            "vod_play_from":"原始$$$过期$$$备用",
+            "vod_play_url":format!("正片${video}$$$正片${video}?b$$$正片${video}?c")
+        }),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let eps = catalog::episodes(&h.app, &film.id).await.unwrap();
+    for (ep, height) in eps.iter().zip([480, 1080, 720]) {
+        cached_native_media(&h, &ep.id, 1920, height).await;
+    }
+    let start = json!({"media_guid":eps[0].id});
+    let issued = runner_post(&h, "/v/api/v1/stream", start.clone()).await;
+    let direct = &issued["direct_link_qualities"];
+    assert!(text(&direct[0], "resolution").ends_with("/原始"));
+    assert!(text(&direct[1], "resolution").ends_with("/过期"));
+    assert!(text(&direct[2], "resolution").ends_with("/备用"));
+    let active = playback::latest(&h.app, &h.other, &eps[0].id)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE episodes SET url=url||'2' WHERE id=?")
+        .bind(&eps[1].id)
+        .execute(&h.app.db)
+        .await
+        .unwrap();
+    let (_, listing) = request(
+        &h,
+        "GET",
+        &format!("/v/api/v1/stream/list/{}", eps[0].id),
+        json!({}),
+        Some(&h.member_raw),
+    )
+    .await;
+    let qualities = &issued["qualities"];
+    assert_eq!(
+        listing["data"]["qualities"],
+        json!([qualities[1], qualities[2]])
+    );
+    let path = "/v/api/v1/stream/directLink";
+    let select = |index| json!({"media_guid":eps[0].id, "direct_link_quality_index":index});
+    for index in [1, 2] {
+        let (status, error) = runner_request(&h, path, select(index)).await;
+        assert_eq!(status, 400, "{error}");
+        assert!(text(&error, "msg").contains("播放地址已更新"));
+        if index == 2 {
+            assert!(text(&error, "msg").contains("重新播放"));
+        }
+        assert!(!playback::get(&h.app, &active.id).await.unwrap().ended);
+    }
+    runner_post(
+        &h,
+        "/v/api/v1/play/record",
+        json!({"media_guid":eps[0].id,"play_link":direct[0]["url"],"ts":23}),
+    )
+    .await;
+    assert_eq!(
+        playback::get(&h.app, &active.id).await.unwrap().position,
+        23.0
+    );
+    let refreshed = runner_post(&h, "/v/api/v1/stream", start).await;
+    assert_ne!(
+        refreshed["direct_link_qualities"][0]["url"],
+        direct[0]["url"]
+    );
+    let switched = runner_post(&h, path, select(2)).await;
+    assert_eq!(switched["file_stream"]["guid"], eps[2].id);
+    assert_eq!(switched["direct_link_quality_index"], 2);
 }

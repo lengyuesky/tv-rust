@@ -218,28 +218,36 @@ async fn selected_line_episodes(
     film: &str,
 ) -> Result<Vec<Episode>> {
     let eps = catalog::episodes(app, film).await?;
-    let explicit = source_season_info(app, id)
-        .await?
-        .map(|v| text(&v, "line_name"));
-    if explicit
-        .as_ref()
-        .is_some_and(|line| !eps.iter().any(|e| &e.line_name == line))
-    {
-        return Err(Error::bad("该播放线路已更新，请重新选择来源"));
-    }
-    let active: Option<String> = sqlx::query_scalar("SELECT e.line_name FROM plays p JOIN episodes e ON e.id=p.episode_id WHERE p.auth_hash=? AND p.film_id=? AND p.ended=0 AND p.expires_at>? ORDER BY p.seq DESC LIMIT 1")
-        .bind(&who.auth_hash).bind(film).bind(now()).fetch_optional(&app.db).await?;
-    let previous: Option<String> = sqlx::query_scalar("SELECT e.line_name FROM progress p JOIN episodes e ON e.id=p.episode_id WHERE p.user_id=? AND p.film_id=?")
-        .bind(&who.user.id).bind(film).fetch_optional(&app.db).await?;
-    let line = explicit
-        .or(active)
-        .or(previous)
-        .filter(|line| eps.iter().any(|e| &e.line_name == line))
-        .or_else(|| default_line(&eps));
+    let line = if let Some(version) = source_season_info(app, id).await? {
+        let line = text(&version, "line_name");
+        if !eps.iter().any(|e| e.line_name == line) {
+            return Err(Error::bad("该播放线路已更新，请重新选择来源"));
+        }
+        Some(line)
+    } else {
+        preferred_line(app, who, film, &eps).await?
+    };
     Ok(eps
         .into_iter()
         .filter(|e| Some(&e.line_name) == line.as_ref())
         .collect())
+}
+
+async fn preferred_line(
+    app: &App,
+    who: &Identity,
+    film: &str,
+    eps: &[Episode],
+) -> Result<Option<String>> {
+    let active: Option<String> = sqlx::query_scalar("SELECT e.line_name FROM plays p JOIN episodes e ON e.id=p.episode_id WHERE p.auth_hash=? AND p.film_id=? AND p.ended=0 AND p.expires_at>? ORDER BY p.seq DESC LIMIT 1")
+        .bind(&who.auth_hash).bind(film).bind(now()).fetch_optional(&app.db).await?;
+    let previous: Option<String> = sqlx::query_scalar("SELECT e.line_name FROM progress p JOIN episodes e ON e.id=p.episode_id WHERE p.user_id=? AND p.film_id=?")
+        .bind(&who.user.id).bind(film).fetch_optional(&app.db).await?;
+    Ok([active, previous]
+        .into_iter()
+        .flatten()
+        .find(|line| eps.iter().any(|e| &e.line_name == line))
+        .or_else(|| default_line(eps)))
 }
 
 /// 地址或线路名看起来是可直接交付的媒体，而不是需要网页解析的播放页。
@@ -285,6 +293,31 @@ fn deliverable(e: &Episode, info: &probe::MediaInfo, forbid_proxy: bool) -> bool
         && (info.kind == "hls" || probe::verified(info) || media_like(e))
 }
 
+fn merge_numbered_episodes(
+    episodes: Vec<Episode>,
+    numbered: &mut BTreeMap<u32, Episode>,
+    mut ambiguous: Option<&mut Vec<Episode>>,
+) {
+    let mut counts = HashMap::new();
+    let episodes: Vec<_> = episodes
+        .into_iter()
+        .map(|e| {
+            let number = catalog::episode_number(&e.title);
+            if let Some(number) = number {
+                *counts.entry(number).or_insert(0) += 1;
+            }
+            (number, e)
+        })
+        .collect();
+    for (number, e) in episodes {
+        if let Some(number) = number.filter(|number| counts[number] == 1) {
+            numbered.entry(number).or_insert(e);
+        } else if let Some(ambiguous) = &mut ambiguous {
+            ambiguous.push(e);
+        }
+    }
+}
+
 async fn work_episodes(app: &App, who: &Identity, film: &Film) -> Result<Vec<Episode>> {
     let work = identity::work(app, film).await?;
     let mut members = identity::members(app, &work.group_key).await?;
@@ -292,27 +325,40 @@ async fn work_episodes(app: &App, who: &Identity, film: &Film) -> Result<Vec<Epi
     members.sort_by_key(|film| film.id != preferred.id);
     let mut numbered = BTreeMap::new();
     let mut ambiguous = Vec::new();
+    let mut backups = Vec::new();
     for member in members {
         if !access::source_allowed(app, &who.user.id, &member.source_id).await?
             || !catalog::source(app, &member.source_id).await?.active()
         {
             continue;
         }
-        let eps = selected_line_episodes(app, who, &work.season_id, &member.id).await?;
-        let mut counts = HashMap::new();
-        for e in &eps {
-            if let Some(number) = catalog::episode_number(&e.title) {
-                *counts.entry(number).or_insert(0) += 1;
-            }
+        let episodes = catalog::episodes(app, &member.id).await?;
+        let selected = preferred_line(app, who, &member.id, &episodes).await?;
+        let mut lines = BTreeMap::<String, Vec<Episode>>::new();
+        for episode in episodes {
+            lines
+                .entry(episode.line_name.clone())
+                .or_default()
+                .push(episode);
         }
-        for e in eps {
-            if let Some(number) =
-                catalog::episode_number(&e.title).filter(|number| counts[number] == 1)
-            {
-                numbered.entry(number).or_insert(e);
-            } else if member.id == preferred.id {
-                ambiguous.push(e);
-            }
+        if let Some(line) = selected.and_then(|line| lines.remove(&line)) {
+            merge_numbered_episodes(
+                line,
+                &mut numbered,
+                (member.id == preferred.id).then_some(&mut ambiguous),
+            );
+        }
+        let mut lines: Vec<_> = lines.into_values().collect();
+        lines.sort_by_key(|episodes| episodes[0].line_order);
+        backups.extend(lines);
+    }
+    // 已选线路保留优先权，备用线路只补明确且在该线路内唯一的集号。
+    for line in backups {
+        merge_numbered_episodes(line, &mut numbered, None);
+    }
+    for e in &ambiguous {
+        if let Some(number) = catalog::episode_number(&e.title) {
+            numbered.remove(&number);
         }
     }
     let mut episodes: Vec<_> = numbered.into_values().collect();
@@ -326,10 +372,43 @@ async fn row(
     episode: Option<&Episode>,
     is_season: bool,
 ) -> Result<native::CatalogItem> {
+    row_with_count(app, who, f, episode, is_season, None).await
+}
+
+async fn episode_rows(
+    app: &App,
+    who: &Identity,
+    f: &Film,
+    parent: &str,
+) -> Result<Vec<native::CatalogItem>> {
+    let unified = identity::find(app, parent).await?.is_some();
+    let eps = if unified {
+        work_episodes(app, who, f).await?
+    } else {
+        selected_line_episodes(app, who, parent, &f.id).await?
+    };
+    let count = (unified && f.kind == "TV").then_some(eps.len());
+    let mut rows = Vec::with_capacity(eps.len());
+    for e in &eps {
+        let mut item = row_with_count(app, who, f, Some(e), false, count).await?;
+        item.parent_id = parent.to_owned();
+        rows.push(item);
+    }
+    Ok(rows)
+}
+
+async fn row_with_count(
+    app: &App,
+    who: &Identity,
+    f: &Film,
+    episode: Option<&Episode>,
+    is_season: bool,
+    directory_count: Option<usize>,
+) -> Result<native::CatalogItem> {
     let work = identity::work(app, f).await?;
     let view = catalog::view(app, &who.user.id, &f.id, false).await?;
     let authorized = view["authorized"] == true;
-    let eps = if authorized {
+    let eps = if authorized && directory_count.is_none() {
         if f.kind == "TV" {
             work_episodes(app, who, f).await?
         } else {
@@ -338,12 +417,12 @@ async fn row(
     } else {
         Vec::new()
     };
-    let first = if authorized {
+    let first = if authorized && episode.is_none() {
         latest_work_episode(app, who, &work, f, &eps).await?
     } else {
         None
     };
-    let count = eps.len();
+    let count = directory_count.filter(|_| authorized).unwrap_or(eps.len());
     let ep = if authorized { episode.or(first) } else { None };
     let info = ep
         .and_then(|e| serde_json::from_str::<probe::MediaInfo>(&e.probe).ok())
@@ -381,8 +460,13 @@ async fn row(
         "Season" => work.id.clone(),
         _ => library(&f.kind),
     };
+    let season_number = if f.kind == "TV" {
+        tv_plugin_proto::episode::season_number(&f.title)
+    } else {
+        None
+    };
     let title = if is_season {
-        "第 1 季".to_owned()
+        format!("第 {} 季", season_number.unwrap_or(1))
     } else if kind == "Episode" {
         episode.unwrap().title.clone()
     } else {
@@ -402,6 +486,7 @@ async fn row(
         .await?
         .iter()
         .any(|film| favored.contains(&film.id));
+    let watched = authorized && is_watched(app, &who.user.id, &id).await?;
     let episode_number = episode
         .or(if is_season { ep } else { None })
         .map(|episode| {
@@ -422,12 +507,18 @@ async fn row(
         playable_id: play_item_guid,
         media_id: ep.map(|e| e.id.clone()).unwrap_or_default(),
         episode_title: ep.map(|e| e.title.clone()),
+        season_number,
         episode_number,
         episode_count: count,
-        poster_id: (authorized && !f.poster.is_empty()).then(|| f.id.clone()),
+        poster_id: if authorized && !f.poster.is_empty() {
+            Some(poster_id(app, who, &f.id).await?)
+        } else {
+            None
+        },
         year: f.year.clone(),
         overview: text(&view, "overview"),
         favorite,
+        watched,
         position: position as u64,
         available: view["available"] == true,
         unavailable_reason: text(&view, "unavailable_reason"),
@@ -777,6 +868,40 @@ pub(crate) async fn source_choices_within(
     Ok(files)
 }
 
+// Runner 的图片加载器有时只发 mode Cookie。给同一登录和影片复用短期图片地址，
+// 不把登录令牌交给服务插件或写入图片路径。带认证的旧地址仍按当前账号读取。
+async fn poster_id(app: &App, who: &Identity, film: &str) -> Result<String> {
+    if who.client == "web" {
+        return Ok(film.to_owned());
+    }
+    let bucket = now() / 1800;
+    let ticket = hash(format!("poster:{bucket}:{film}:{}", who.auth_hash));
+    let id = format!("{film}~{ticket}");
+    let key = format!("native-poster:{}", hash(&id));
+    if app.cache_get(&key).await?.is_none() {
+        app.cache_put(&key, &json!(who.auth_hash), 3600).await?;
+    }
+    Ok(id)
+}
+
+fn poster_film(id: &str) -> &str {
+    id.split_once('~').map_or(id, |(film, _)| film)
+}
+
+async fn poster_with_ticket(app: &App, plugin: &str, id: &str) -> Result<Response> {
+    let (film, _) = id.split_once('~').ok_or_else(Error::unauthorized)?;
+    let key = format!("native-poster:{}", hash(id));
+    let ticket = app.cache_get(&key).await?.ok_or_else(Error::unauthorized)?;
+    let who =
+        auth::identity_for_hash(app, ticket.as_str().ok_or_else(Error::unauthorized)?).await?;
+    if who.client != plugin {
+        return Err(Error::unauthorized());
+    }
+    crate::api::poster(app, &who.user.id, film)
+        .await
+        .map(private)
+}
+
 async fn source_poster(app: &App, who: &Identity, path: &str) -> Result<Response> {
     let id = path.split('/').next().ok_or_else(Error::missing)?;
     let view = source_season_info(app, id)
@@ -858,22 +983,134 @@ pub(crate) async fn finish_source_switch(
     }
     Ok(())
 }
+
 async fn search_rows(
     app: &App,
     who: &Identity,
     query: &str,
     page: i64,
-) -> Result<Vec<native::CatalogItem>> {
-    let mut rows = Vec::new();
-    let result = catalog::search(app, &who.user.id, query, page, None).await?;
+    size: Option<usize>,
+    filters: &Value,
+) -> Result<native::CatalogPage> {
+    // 按每轮十部估算补查量，预算只随页长增加，命中缓存的前页不占额度。
+    let budget = size.unwrap_or(1).div_ceil(10).max(4);
+    let mut remaining = budget;
+    let user = &who.user.id;
+    let (kinds, watched) = list_filters(filters);
+    let page_range = |len: usize| (page as usize - 1) * len..page as usize * len;
+    let mut range = size.map(page_range);
     let mut seen = HashSet::new();
-    for v in result["items"].as_array().into_iter().flatten() {
-        let f = catalog::film(app, &text(v, "id")).await?;
-        if seen.insert(identity::key(&f)) {
-            rows.push(row(app, who, &f, None, false).await?);
+    let mut selected = Vec::new();
+    let mut total = 0;
+    let mut more = false;
+    for upstream in 1..=500 {
+        let mode = catalog::SearchMode::Paged {
+            remaining: &mut remaining,
+        };
+        let mut result = catalog::search_inner(app, user, query, upstream, None, mode).await?;
+        if result["sources"].as_array().is_some_and(|sources| {
+            !sources.is_empty() && sources.iter().all(|source| source["ok"] != true)
+        }) {
+            return Err(Error::unavailable("可用视频源暂时无法搜索，请稍后重试"));
+        }
+        more = result["has_more"] == true;
+        let before = total;
+        for value in result["items"].as_array_mut().into_iter().flatten() {
+            let film: Film =
+                serde_json::from_value(value.take()).map_err(|_| Error::bad("搜索结果格式无效"))?;
+            if !seen.insert(identity::key(&film))
+                || (!kinds.is_empty() && !kinds.contains(film.kind.as_str()))
+            {
+                continue;
+            }
+            if let Some(watched) = watched
+                && is_watched(app, user, &identity::work(app, &film).await?.id).await? != watched
+            {
+                continue;
+            }
+            // 没有 page_size 的老客户端按原上游页读取；指定页长时在去重后取连续区间。
+            if range
+                .as_ref()
+                .map_or(upstream == page, |range| range.contains(&total))
+            {
+                selected.push(film.id);
+            }
+            total += 1;
+        }
+        // 小页来源在首轮预算内凑不满一页时，以实际可见作品数为页长。
+        // 每次翻页都在相同的上游页重算这个边界，避免跳过短页之后的作品。
+        if upstream as usize == budget && size.is_some_and(|size| total < size) {
+            range = Some(page_range(total));
+        }
+        if !more
+            || range
+                .as_ref()
+                .map_or(upstream == page, |range| total >= range.end)
+        {
+            break;
+        }
+        // 部分来源忽略 pg 并反复返回首页，避免在已取得结果时因这些来源拖垮搜索。
+        if remaining == 0 && total == before && !selected.is_empty() {
+            break;
         }
     }
-    Ok(rows)
+    let mut items = Vec::with_capacity(selected.len());
+    for id in selected {
+        let film = catalog::film(app, &id).await?;
+        items.push(row(app, who, &film, None, false).await?);
+    }
+    // 飞牛按请求页长判断是否还能翻页。短页也要给出下一页入口，结束时返回精确总数。
+    if more && !items.is_empty() {
+        total = total.max(page as usize * size.unwrap_or_default()) + 1;
+    }
+    Ok(native::CatalogPage { items, total })
+}
+
+async fn library_films(app: &App, user: &str, favorites: bool) -> Result<Vec<Film>> {
+    let query = if favorites {
+        "SELECT f.* FROM films f JOIN favorites fav ON fav.film_id=f.id WHERE fav.user_id=? ORDER BY f.id"
+    } else {
+        "SELECT f.* FROM films f WHERE f.id IN (SELECT film_id FROM favorites WHERE user_id=?1 \
+         UNION SELECT film_id FROM progress WHERE user_id=?1) ORDER BY f.id"
+    };
+    let mut films: Vec<Film> = sqlx::query_as(query).bind(user).fetch_all(&app.db).await?;
+    let mut works = HashSet::new();
+    films.retain(|film| works.insert(identity::key(film)));
+    Ok(films)
+}
+
+fn watched_flag(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(value) => Some(*value),
+        Value::Number(value) if value.as_i64() == Some(0) => Some(false),
+        Value::Number(value) if value.as_i64() == Some(1) => Some(true),
+        Value::String(value) if value.trim() == "0" => Some(false),
+        Value::String(value) if value.trim() == "1" => Some(true),
+        _ => None,
+    }
+}
+
+fn list_filters(v: &Value) -> (HashSet<&str>, Option<bool>) {
+    let kinds = v["tags"]["type"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .flat_map(|kind| kind.split(','))
+        .map(str::trim)
+        .collect();
+    let watched = [
+        &v["is_watched"],
+        &v["watched"],
+        &v["tags"]["is_watched"],
+        &v["tags"]["watched"],
+    ]
+    .into_iter()
+    .find_map(|value| match value.as_array().map(Vec::as_slice) {
+        Some([flag]) => watched_flag(flag),
+        _ => watched_flag(value),
+    });
+    (kinds, watched)
 }
 
 async fn list(
@@ -887,9 +1124,11 @@ async fn list(
     let page = v["page"].as_i64().unwrap_or(1).clamp(1, 500);
     let size = v["page_size"].as_i64().unwrap_or(50).clamp(1, 128);
     let mut rows = Vec::new();
-    let remote_search = !query.trim().is_empty() && !favorites;
-    if remote_search {
-        rows = search_rows(app, who, &query, page).await?;
+    let mut search_total = None;
+    if !query.trim().is_empty() && !favorites {
+        let search = search_rows(app, who, &query, page, Some(size as usize), v).await?;
+        search_total = Some(search.total);
+        rows = search.items;
     } else if !ancestor.is_empty() && ancestor != library("Movie") && ancestor != library("TV") {
         let f = authorized_film(app, who, &ancestor).await?;
         let f = catalog::detail(app, &who.user.id, &f.id, false).await?;
@@ -900,58 +1139,65 @@ async fn list(
         {
             rows.push(row(app, who, &f, None, true).await?);
         } else {
-            let eps = if identity::find(app, &ancestor).await?.is_some() {
-                work_episodes(app, who, &f).await?
-            } else {
-                selected_line_episodes(app, who, &ancestor, &f.id).await?
-            };
-            for e in &eps {
-                let mut item = row(app, who, &f, Some(e), false).await?;
-                item.parent_id = ancestor.clone();
-                rows.push(item);
-            }
+            rows = episode_rows(app, who, &f, &ancestor).await?;
         }
     } else {
-        let ids: Vec<String> = if favorites {
-            sqlx::query_scalar("SELECT film_id FROM favorites WHERE user_id=?")
-                .bind(&who.user.id)
-                .fetch_all(&app.db)
-                .await?
-        } else {
-            sqlx::query_scalar("SELECT film_id FROM favorites WHERE user_id=? UNION SELECT film_id FROM progress WHERE user_id=?").bind(&who.user.id).bind(&who.user.id).fetch_all(&app.db).await?
-        };
-        let mut seen = HashSet::new();
-        for id in ids {
-            let f = catalog::film(app, &id).await?;
-            if (ancestor.is_empty() || ancestor == library(&f.kind))
-                && seen.insert(identity::key(&f))
-            {
+        for f in library_films(app, &who.user.id, favorites).await? {
+            if ancestor.is_empty() || ancestor == library(&f.kind) {
                 let work = identity::work(app, &f).await?;
                 let selected = identity::preferred(app, who, &work).await.unwrap_or(f);
                 rows.push(row(app, who, &selected, None, false).await?);
             }
         }
     }
-    if let Some(types) = v["tags"]["type"].as_array().filter(|v| !v.is_empty()) {
-        rows.retain(|r| types.iter().any(|kind| kind == &r.kind));
+    if search_total.is_none() {
+        let (kinds, watched) = list_filters(v);
+        rows.retain(|row| {
+            (kinds.is_empty() || kinds.contains(row.kind.as_str()))
+                && watched.is_none_or(|value| row.watched == value)
+        });
     }
     if favorites && !query.is_empty() {
-        rows.retain(|r| r.title.to_lowercase().contains(&query.to_lowercase()));
+        let query = query.to_lowercase();
+        rows.retain(|r| r.title.to_lowercase().contains(&query));
     }
-    if !remote_search {
+    let sort_field = |key: &str| {
+        v[key]
+            .as_str()
+            .or_else(|| v["tags"][key].as_str())
+            .unwrap_or_default()
+            .trim()
+    };
+    let column = sort_field("sort_column");
+    if matches!(
+        column,
+        "sort_title" | "release_date" | "air_date" | "year" | "create_time"
+    ) {
+        let descending = !sort_field("sort_type").eq_ignore_ascii_case("ASC");
+        rows.sort_by(|left, right| {
+            let order = match column {
+                "release_date" | "air_date" | "year" => left.year.cmp(&right.year),
+                "create_time" => left.updated_at.cmp(&right.updated_at),
+                _ => left.title.cmp(&right.title),
+            };
+            let order = if descending { order.reverse() } else { order };
+            order
+                .then_with(|| left.episode_number.cmp(&right.episode_number))
+                .then_with(|| left.title.cmp(&right.title))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+    } else if search_total.is_none() {
         if rows.iter().all(|row| row.kind == "Episode") {
             rows.sort_by_key(|row| row.episode_number);
         } else {
             rows.sort_by(|left, right| left.title.cmp(&right.title));
         }
     }
+    if let Some(total) = search_total {
+        return Ok(native::CatalogPage { items: rows, total });
+    }
     let total = rows.len();
-    // 远端搜索已经按源分页；只对本地目录再次分页。
-    let start = if query.trim().is_empty() || favorites {
-        ((page - 1) * size) as usize
-    } else {
-        0
-    };
+    let start = ((page - 1) * size) as usize;
     Ok(native::CatalogPage {
         items: rows.into_iter().skip(start).take(size as usize).collect(),
         total,
@@ -1004,6 +1250,27 @@ pub(crate) async fn execute(
             .insert("cache-control", "no-store".parse().unwrap());
         return Ok(private(response));
     }
+    if matches!(method, Method::GET | Method::HEAD)
+        && !headers.contains_key("authorization")
+        && auth::token(&headers).is_none()
+    {
+        match &action {
+            Action::Poster { id } => return poster_with_ticket(app, plugin, id).await,
+            Action::PosterByPath => {
+                let path = url::form_urlencoded::parse(
+                    request.uri().query().unwrap_or_default().as_bytes(),
+                )
+                .find(|(key, _)| key == "path")
+                .ok_or_else(Error::unauthorized)?;
+                let id = path
+                    .1
+                    .strip_prefix("/tv-poster/")
+                    .ok_or_else(Error::unauthorized)?;
+                return poster_with_ticket(app, plugin, id).await;
+            }
+            _ => {}
+        }
+    }
     let who = native_playback::Session {
         plugin,
         identity: auth::identity(app, &headers).await?,
@@ -1030,6 +1297,33 @@ pub(crate) async fn execute(
         Action::Items | Action::Favorites => Ok(data(
             list(app, &who, &v, action == Action::Favorites).await?,
         )),
+        Action::People { id } if method == Method::POST => {
+            let film = authorized_film(app, &who, &id).await?;
+            let mut people = Vec::new();
+            for (role, names) in [("director", &film.director), ("actor", &film.actor)] {
+                let mut seen = HashSet::new();
+                for name in names
+                    .split([',', '，', '、', '/', ';', '；', '\n'])
+                    .map(str::trim)
+                {
+                    if !matches!(name, "" | "未知" | "暂无" | "不详") && seen.insert(name) {
+                        people.push(native::Person {
+                            id: guid(&["fntv-person", &film.id, role, name]),
+                            name: name.to_owned(),
+                            role: role.to_owned(),
+                        });
+                    }
+                }
+            }
+            let page = v["page"].as_u64().unwrap_or(1).clamp(1, 500) as usize;
+            let size = v["page_size"].as_u64().unwrap_or(200).clamp(1, 200) as usize;
+            let offset = (page - 1) * size;
+            Ok(data(native::PersonPage {
+                total: people.len(),
+                people: people.into_iter().skip(offset).take(size).collect(),
+                offset,
+            }))
+        }
         Action::GetPreference | Action::SetPreference => {
             let key = format!("{}:{}", text(&v, "mdb_guid"), text(&v, "key"));
             if key.len() > 512 {
@@ -1106,20 +1400,35 @@ async fn read(
             if q.trim().is_empty() {
                 return Ok(data(json!([])));
             }
-            Ok(data(search_rows(app, who, q, 1).await?))
+            let page = query
+                .get("page")
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(1)
+                .clamp(1, 500);
+            let size = query
+                .get("page_size")
+                .and_then(|value| value.parse::<i64>().ok())
+                .map(|size| size.clamp(1, 128) as usize);
+            Ok(data(
+                search_rows(app, who, q, page, size, &Value::Null)
+                    .await?
+                    .items,
+            ))
         }
-        Action::Identify => Ok(data(
-            json!({"id": who.user.id, "username": who.user.username, "admin": who.user.admin}),
-        )),
+        Action::Identify => {
+            let server_id = native_playback::origin(app, &headers)
+                .ok()
+                .map(|origin| guid(&["server", &origin]).replace('-', ""));
+            Ok(data(json!({
+                "id": who.user.id, "username": who.user.username, "admin": who.user.admin,
+                "server_id": server_id
+            })))
+        }
         Action::Libraries => Ok(data(libraries())),
         Action::Summary => {
-            let page = list(app, who, &json!({"page_size":128}), false).await?;
-            let movies = page
-                .items
-                .iter()
-                .filter(|item| item.kind == "Movie")
-                .count();
-            let series = page.items.iter().filter(|item| item.kind == "TV").count();
+            let films = library_films(app, &who.user.id, false).await?;
+            let movies = films.iter().filter(|film| film.kind == "Movie").count();
+            let series = films.iter().filter(|film| film.kind == "TV").count();
             Ok(data(
                 json!({"movies": movies, "series": series, "movies_id": library("Movie"), "series_id": library("TV")}),
             ))
@@ -1176,18 +1485,7 @@ async fn read(
             if matches!(action, Action::Seasons { .. }) {
                 return Ok(data([row(app, who, &f, None, true).await?]));
             }
-            let eps = if identity::find(app, id).await?.is_some() {
-                work_episodes(app, who, &f).await?
-            } else {
-                selected_line_episodes(app, who, id, &f.id).await?
-            };
-            let mut rows = Vec::new();
-            for e in &eps {
-                let mut item = row(app, who, &f, Some(e), false).await?;
-                item.parent_id = id.clone();
-                rows.push(item);
-            }
-            Ok(data(rows))
+            Ok(data(episode_rows(app, who, &f, id).await?))
         }
         Action::Streams { id: Some(id) } => Ok(data(
             stream_list(app, who, id, query.get("refresh").is_some_and(|v| v == "1")).await?,
@@ -1221,14 +1519,18 @@ async fn read(
                 .await
                 .map(private)
         }
-        Action::Poster { id } => crate::api::poster(app, &who.user.id, id).await.map(private),
+        Action::Poster { id } => crate::api::poster(app, &who.user.id, poster_film(id))
+            .await
+            .map(private),
         Action::SourcePoster { id } => source_poster(app, who, id).await.map(private),
         Action::PosterByPath => {
             let image = query.get("path").ok_or_else(Error::missing)?;
             if let Some(id) = image.strip_prefix("/fntv-source-poster/") {
                 source_poster(app, who, id).await.map(private)
             } else if let Some(id) = image.strip_prefix("/tv-poster/") {
-                crate::api::poster(app, &who.user.id, id).await.map(private)
+                crate::api::poster(app, &who.user.id, poster_film(id))
+                    .await
+                    .map(private)
             } else {
                 Err(Error::missing())
             }
@@ -1246,6 +1548,108 @@ fn reference(v: &Value) -> (String, String) {
         media
     };
     (item, reference)
+}
+
+async fn is_watched(app: &App, user: &str, item: &str) -> Result<bool> {
+    let mut connection = app.db.acquire().await?;
+    let sources: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT f.source_id FROM fntv_watched w JOIN films f ON f.id=w.film_id \
+         WHERE w.user_id=? AND w.item_id=?",
+    )
+    .bind(user)
+    .bind(item)
+    .fetch_all(&mut *connection)
+    .await?;
+    for source in sources {
+        if access::source_allowed_on(&mut connection, user, &source).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn change_watched(app: &App, who: &Identity, v: &Value, method: Method) -> Result<()> {
+    if !matches!(method, Method::POST | Method::PUT | Method::DELETE) {
+        return Err(Error::bad("已看状态需要 POST、PUT 或 DELETE"));
+    }
+    let watched = method != Method::DELETE
+        && watched_flag(&v["watched"])
+            .or_else(|| watched_flag(&v["is_watched"]))
+            .unwrap_or(true);
+    let mut media = text(v, "media_guid");
+    let target = ["item_guid", "guid"]
+        .into_iter()
+        .map(|key| text(v, key))
+        .find(|id| !id.is_empty())
+        .unwrap_or_else(|| media.clone());
+    if target.is_empty() {
+        return Err(Error::bad("请选择要标记的条目"));
+    }
+    let f = authorized_film(app, who, &target).await?;
+    let work = identity::work(app, &f).await?;
+    // 单集用统一集号身份；电影、作品和季保留各自的目录身份。
+    let item = if f.kind != "TV" || target == work.id || target == f.id {
+        work.id.clone()
+    } else if target == work.season_id
+        || target == season(&f.id)
+        || source_season_info(app, &target).await?.is_some()
+    {
+        work.season_id.clone()
+    } else if let Some((_, number)) = identity::episode_work(app, &target).await? {
+        // Runner 只发 item_guid 时，缺集由其他来源补齐的单集必须关联实际提供它的来源。
+        if watched && (media.is_empty() || media == target) {
+            media = work_episodes(app, who, &f)
+                .await?
+                .into_iter()
+                .find(|episode| catalog::episode_number(&episode.title) == Some(number))
+                .ok_or_else(Error::missing)?
+                .id;
+        }
+        target.clone()
+    } else {
+        let episode = catalog::episode(app, &target).await?;
+        identity::episode_guid(app, &f, &episode).await?
+    };
+    let resolved = if media.is_empty() || media == target {
+        f.clone()
+    } else {
+        let e = catalog::episode(app, &media).await?;
+        let media_film = catalog::film(app, &e.film_id).await?;
+        access::require_source(app, &who.user.id, &media_film.source_id).await?;
+        if identity::key(&media_film) != work.group_key
+            || (item != work.id
+                && item != work.season_id
+                && identity::episode_guid(app, &media_film, &e).await? != item)
+        {
+            return Err(Error::bad("媒体与要标记的条目不匹配"));
+        }
+        media_film
+    };
+    let user = &who.user.id;
+    let mut tx = app.db.begin_with("BEGIN IMMEDIATE").await?;
+    if !access::source_allowed_on(&mut tx, user, &f.source_id).await?
+        || (resolved.source_id != f.source_id
+            && !access::source_allowed_on(&mut tx, user, &resolved.source_id).await?)
+    {
+        return Err(Error::denied(access::UNAUTHORIZED_SOURCE));
+    }
+    if watched {
+        sqlx::query("INSERT OR IGNORE INTO fntv_watched(user_id,item_id,film_id) VALUES(?,?,?)")
+            .bind(user)
+            .bind(&item)
+            .bind(&resolved.id)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        // 同一条目可能在多个来源留下标记，清除后恢复来源授权也不应重新出现。
+        sqlx::query("DELETE FROM fntv_watched WHERE user_id=? AND item_id=?")
+            .bind(user)
+            .bind(&item)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn change_item(
@@ -1291,7 +1695,7 @@ async fn change_item(
         }
         return Ok(data(true));
     }
-    authorized_film(app, who, reference).await?;
+    change_watched(app, who, v, method).await?;
     Ok(data(true))
 }
 
@@ -1304,24 +1708,50 @@ async fn play(
 ) -> Result<Response> {
     let (item, id) = reference(&v);
     let reference = id.as_str();
-    if action == Action::Record && native_playback::record(app, who, &v).await? {
-        return Ok(data(true));
+    if action == Action::Record {
+        if v["ts"].as_f64() == Some(0.0)
+            && (v["play_link"].is_null() || v["play_link"].as_str() == Some(""))
+        {
+            // 继续观看的“从头开始播放”发生在新会话签发之前。
+            let e = match catalog::episode(app, reference).await {
+                Ok(e) => e,
+                Err(error) if error.0 == axum::http::StatusCode::NOT_FOUND => {
+                    resolve_episode(app, who, reference).await?
+                }
+                Err(error) => return Err(error),
+            };
+            validate_item_media(app, who, &item, &e).await?;
+            playback::reset_position(app, who, &e).await?;
+            return Ok(data(true));
+        }
+        if native_playback::record(app, who, &v).await? {
+            return Ok(data(true));
+        }
     }
     let mut e = resolve_episode(app, who, reference).await?;
     let selection = if matches!(action, Action::Stream | Action::Start) {
-        let start_current = action == Action::Start && runner_direct(app, headers);
-        native_playback::selected(app, who, &e, &v, start_current).await?
+        native_playback::selected(
+            app,
+            who,
+            &e,
+            &v,
+            action == Action::Start,
+            runner_direct(app, headers),
+        )
+        .await?
     } else {
         None
     };
     if let Some((target, _)) = &selection {
         e = target.clone();
+    } else {
+        validate_item_media(app, who, &item, &e).await?;
     }
-    validate_item_media(app, who, &item, &e).await?;
     catalog::available(app, &who.user.id, &e.id).await?;
-    let prepares = *app.forbid_proxy.borrow()
-        && selection.is_none()
-        && matches!(action, Action::Prepare | Action::Stream);
+    if action == Action::Record && v["play_link"].as_str().is_none_or(str::is_empty) {
+        return Err(Error::bad("播放关联标识无效"));
+    }
+    let prepares = selection.is_none() && matches!(action, Action::Prepare | Action::Stream);
     let mut info = match probe::get(app, &e).await {
         Ok(info) => info,
         // 当前来源确认是网页或图片时先保留原因，交给起播准备寻找同集的可用来源；
@@ -1341,7 +1771,7 @@ async fn play(
     if prepares {
         let original = e.clone();
         (e, info, preparation_notice, prepared_for_client) =
-            native_playback::prepare_start(app, who, &e, &info).await?;
+            native_playback::prepare_start(app, who, &e, &info, v["media_guid"] == e.id).await?;
         // 缓存提示不代表再次换源，只承接本次真正换源前的单集位置。
         if action == Action::Prepare && e.id != original.id {
             preparation_from = Some(original);
@@ -1429,7 +1859,10 @@ async fn play(
             // 手动为当前飞牛会话选择的转发只应用于该次播放；普通新播放仍优先直链。
             let previous = playback::latest(app, who, &e.id).await.ok().filter(|p| {
                 selection.is_some()
-                    || p.mode == "proxy" && p.state == "fallback" && !*app.forbid_proxy.borrow()
+                    || !p.recording_disabled
+                        && p.mode == "proxy"
+                        && p.state == "fallback"
+                        && !*app.forbid_proxy.borrow()
             });
             let (delivered, play_id) = if let Some(ref p) = previous {
                 if let Some((_, link)) = &selection {
@@ -1532,8 +1965,6 @@ async fn play(
                 None => native_playback::current_link(app, who, &e.id).await?,
             };
             if let Some(link) = link {
-                let link =
-                    native_playback::client_link(&link, &info.kind, *app.forbid_proxy.borrow())?;
                 let playback = native::Playback {
                     link,
                     media: Some(media(&e, &info)),
@@ -1544,8 +1975,8 @@ async fn play(
                 return Ok((delivery, Json(playback)).into_response());
             }
             let p = match playback::latest(app, who, &e.id).await {
-                Ok(p) => p,
-                Err(_) => {
+                Ok(p) if !p.recording_disabled => p,
+                _ => {
                     let start = playback::start(app, who, &e.id).await?;
                     playback::get(app, &text(&start, "id")).await?
                 }

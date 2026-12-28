@@ -44,9 +44,16 @@ struct Choice {
     kind: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     client_only: bool,
+    // 在参考项上记录签发时是否作为 STRM 首项，交付权限仍读取当前转发策略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct_first: Option<bool>,
 }
 
 impl Choice {
+    fn offers_direct_links(&self, direct_hls: bool) -> bool {
+        direct_hls || !self.is_hls()
+    }
+
     fn is_hls(&self) -> bool {
         self.kind == "hls"
             || self.kind.is_empty()
@@ -293,13 +300,75 @@ async fn direct_ready_within(
         .unwrap_or_else(|_| Err(Error::bad("当前来源未能及时完成直链准备")))
 }
 
+async fn ready_alternative(
+    app: &App,
+    user: &str,
+    candidate: &Episode,
+    known: Option<probe::MediaInfo>,
+    forbid_proxy: bool,
+) -> Option<probe::MediaInfo> {
+    let info = match known {
+        Some(info) if forbid_proxy || info.kind != "hls" => info,
+        previous => {
+            // 转发允许加密 HLS。重新探测清单与首段，使用宿主已有的媒体识别能力
+            // 验证它能交付视频，不套用客户端直链对加密和分片区间的限制。
+            tokio::time::timeout(
+                Duration::from_secs(4),
+                probe::source_quality(app, user, candidate, previous.is_some(), true),
+            )
+            .await
+            .ok()?
+            .ok()?
+        }
+    };
+    if !probe::verified(&info) || probe::require_available(&info).is_err() {
+        return None;
+    }
+    if forbid_proxy || *app.forbid_proxy.borrow() {
+        // 之前没赶上起播期限的任务仍在后台运行，本次只短暂等待。
+        let wait = if direct_ready_pending(app, candidate) {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(3)
+        };
+        direct_ready_within(app, user, candidate, &info, wait)
+            .await
+            .ok()?;
+    }
+    Some(info)
+}
+
+async fn inactive_menu_choice(app: &App, who: &Session<'_>, episode: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM fntv_playback_menus m JOIN plays p ON p.id=m.active_play_id \
+         JOIN json_each(m.choices) c WHERE m.auth_hash=? AND m.plugin_id=? AND m.closed=0 \
+         AND m.expires_at>? AND p.ended=0 AND p.expires_at>? AND p.episode_id<>? \
+         AND json_extract(c.value,'$.episode_id')=?)",
+    )
+    .bind(&who.auth_hash)
+    .bind(who.plugin)
+    .bind(now())
+    .bind(now())
+    .bind(episode)
+    .bind(episode)
+    .fetch_one(&app.db)
+    .await?)
+}
+
 pub(crate) async fn prepare_start(
     app: &App,
-    who: &Identity,
+    who: &Session<'_>,
     current: &Episode,
     info: &probe::MediaInfo,
+    requested_media: bool,
 ) -> Result<(Episode, probe::MediaInfo, Option<String>, bool)> {
-    let failure = match direct_ready(app, &who.user.id, current, info).await {
+    let forbid_proxy = *app.forbid_proxy.borrow();
+    let result = if forbid_proxy {
+        direct_ready(app, &who.user.id, current, info).await
+    } else {
+        probe::require_available(info)
+    };
+    let failure = match result {
         Ok(()) => {
             let notice = app
                 .cache_get(&preparation_key(who, &current.id))
@@ -307,6 +376,14 @@ pub(crate) async fn prepare_start(
                 .map(|value| text(&value, "notice"))
                 .filter(|notice| !notice.is_empty());
             return Ok((current.clone(), info.clone(), notice, false));
+        }
+        // 直接指定当前菜单中的另一条线路属于手动换源。目标失效时保留原会话。
+        Err(error)
+            if !forbid_proxy
+                && requested_media
+                && inactive_menu_choice(app, who, &current.id).await? =>
+        {
+            return Err(error);
         }
         Err(error) => error.1,
     };
@@ -359,29 +436,22 @@ pub(crate) async fn prepare_start(
                 probe::last_known(&candidate).filter(|info| info.kind == "hls" || cached.is_some());
             match known {
                 Some(info) if probe::verified(&info) => measured.push((candidate, info, source)),
-                // 缓存期内已确认失效、被拒绝、加密或不是媒体的来源不再尝试；临时超时或过期后重新识别。
+                // 直链无法处理加密清单，两种模式都跳过已确认失效的地址。
                 Some(info)
                     if cached.is_some()
-                        && (probe::require_available(&info).is_err() || info.encrypted) => {}
+                        && (probe::require_available(&info).is_err()
+                            || forbid_proxy && info.encrypted) => {}
                 _ => unknown.push((candidate, source)),
             }
         }
     }
     let mut selected = None;
     for (candidate, info, source) in measured {
-        // 预检还在后台进行的备选只短暂等待：它上次就没赶上，不让每次起播都为它
-        // 再等满三秒；后台完成后下一次起播直接命中结果。
-        let wait = if direct_ready_pending(app, &candidate) {
-            Duration::from_millis(500)
-        } else {
-            Duration::from_secs(3)
-        };
-        if tokio::time::timeout_at(
+        if let Ok(Some(info)) = tokio::time::timeout_at(
             deadline,
-            direct_ready_within(app, &who.user.id, &candidate, &info, wait),
+            ready_alternative(app, &who.user.id, &candidate, Some(info), forbid_proxy),
         )
         .await
-        .is_ok_and(|result| result.is_ok())
         {
             selected = Some((candidate, info, source));
             break;
@@ -394,18 +464,7 @@ pub(crate) async fn prepare_start(
         let user = who.user.id.as_str();
         let checks =
             futures_util::stream::iter(unknown.into_iter().map(|(candidate, source)| async move {
-                // 单个慢源最多占用四秒，不让它耗尽整个起播期限。
-                let info = tokio::time::timeout(
-                    Duration::from_secs(4),
-                    probe::source_quality(app, user, &candidate, false, true),
-                )
-                .await
-                .ok()?
-                .ok()
-                .filter(probe::verified)?;
-                direct_ready(app, &who.user.id, &candidate, &info)
-                    .await
-                    .ok()?;
+                let info = ready_alternative(app, user, &candidate, None, forbid_proxy).await?;
                 Some((candidate, info, source))
             }))
             .buffer_unordered(2);
@@ -419,8 +478,13 @@ pub(crate) async fn prepare_start(
     }
     if let Some((candidate, info, source)) = selected {
         let original = catalog::source(app, &original_film.source_id).await?;
+        let preparation = if forbid_proxy {
+            "直链准备"
+        } else {
+            "起播准备"
+        };
         let notice = format!(
-            "来源“{}”直链准备失败（{}），已换用同集来源“{}”",
+            "来源“{}”{preparation}失败（{}），已换用同集来源“{}”",
             original.name, failure, source.name
         );
         app.cache_put(
@@ -490,11 +554,10 @@ fn choice_index(selector: &str) -> Result<usize> {
     index.parse().map_err(|_| Error::bad("播放来源序号无效"))
 }
 
-pub(crate) fn client_link(link: &str, kind: &str, direct_hls: bool) -> Result<String> {
-    if kind == "hls" && !direct_hls {
-        // 原生 HLS 的 play/play 通道由客户端补上服务地址，参考 fnmedia-ext。
-        // STRM 的 MP4 直链通道仍交付绝对地址。
-        Ok(net::valid_url(link)?.path().to_owned())
+fn client_link(link: &str, relative: bool) -> Result<String> {
+    if relative {
+        let url = net::valid_url(link)?;
+        Ok(url[url::Position::BeforePath..].to_owned())
     } else {
         Ok(link.to_owned())
     }
@@ -521,6 +584,8 @@ struct Menu {
     expires_at: i64,
     recording_disabled: bool,
     closed: bool,
+    #[sqlx(default)]
+    position_reset: bool,
     #[sqlx(skip)]
     linked_play_id: Option<String>,
 }
@@ -552,9 +617,10 @@ fn return_key(menu: &str, play: &str) -> String {
 impl Menu {
     async fn latest(app: &App, who: &Session<'_>, episode: &str) -> Result<Option<Self>> {
         Ok(sqlx::query_as(
-            "SELECT * FROM fntv_playback_menus WHERE auth_hash=? AND plugin_id=? \
-             AND (reference_episode_id=? OR active_play_id IN (SELECT id FROM plays WHERE episode_id=?)) \
-             AND closed=0 AND expires_at>? ORDER BY rowid DESC LIMIT 1",
+            "SELECT m.*, (p.recording_disabled=1 AND m.recording_disabled=0) AS position_reset \
+             FROM fntv_playback_menus m JOIN plays p ON p.id=m.active_play_id \
+             WHERE m.auth_hash=? AND m.plugin_id=? AND (m.reference_episode_id=? OR p.episode_id=?) \
+             AND m.closed=0 AND m.expires_at>? ORDER BY m.rowid DESC LIMIT 1",
         )
         .bind(&who.auth_hash)
         .bind(who.plugin)
@@ -648,6 +714,14 @@ impl Menu {
         }
         Ok(choice.delivery_link(direct))
     }
+
+    fn start_link(&self, app: &App, choice: &Choice, link: &str) -> Result<String> {
+        // 原生 HLS 菜单的 play/play 通道由客户端补全服务地址，换到 MP4 时也沿用。
+        client_link(
+            link,
+            !*app.forbid_proxy.borrow() && (choice.is_hls() || self.original_hls().is_ok()),
+        )
+    }
 }
 
 pub(crate) async fn list_sources(
@@ -667,11 +741,25 @@ pub(crate) async fn list_sources(
                 .iter()
                 .map(|file| (file.media.id.as_str(), &file.source))
                 .collect();
+            // 同一媒体 ID 的临时地址可能已经换新。一次比对菜单快照与目录，
+            // 保留签发顺序和选择码，避免为每条线路重复取链。
+            let unchanged: Vec<(String, u64)> = sqlx::query_as(
+                "SELECT e.id,json_extract(c.value,'$.bitrate') FROM fntv_playback_menus m \
+                 JOIN json_each(m.choices) c JOIN episodes e ON e.id=json_extract(c.value,'$.episode_id') \
+                 WHERE m.id=? AND m.active_play_id=? AND m.closed=0 AND e.active=1 \
+                 AND e.url=json_extract(c.value,'$.media_url') \
+                 AND (e.url_expires_at IS NULL OR e.url_expires_at>?) ORDER BY c.key",
+            )
+            .bind(&menu.id)
+            .bind(id)
+            .bind(now())
+            .fetch_all(&app.db)
+            .await?;
             let mut result = Vec::new();
-            for choice in menu.choices()? {
-                if let Some(&source) = available.get(choice.episode_id.as_str()) {
+            for (episode_id, bitrate) in unchanged {
+                if let Some(&source) = available.get(episode_id.as_str()) {
                     let mut source = source.clone();
-                    source.selector = Some(choice.bitrate);
+                    source.selector = Some(bitrate);
                     result.push(source);
                 }
             }
@@ -1074,7 +1162,16 @@ async fn activate(
         {
             return Err(Error::unauthorized());
         }
-        if p.episode_id == e.id && !p.ended {
+        let reset = p.recording_disabled && !fresh.recording_disabled;
+        if matches!(action, Activation::ExplicitSwitch) {
+            if menu.position_reset != reset {
+                return Err(Error::bad("观看记录已更新，请重新播放"));
+            }
+        } else if reset && (p.ended || p.episode_id != e.id) {
+            // 清零后旧清单可继续读当前媒体，但不能激活可写进度的新会话。
+            return Err(Error::unauthorized());
+        }
+        if p.episode_id == e.id && !p.ended && !menu.position_reset {
             sqlx::query("UPDATE plays SET native_link_hash=? WHERE id=?")
                 .bind(hash(record_binding(&menu.id, id)))
                 .bind(id)
@@ -1103,6 +1200,15 @@ async fn activate(
     }
     let started = playback::start_native(app, who, &e.id, client_only).await?;
     let id = text(&started, "id");
+    if menu.position_reset && matches!(action, Activation::ExplicitSwitch) {
+        // 从头播放只禁用旧播放，移除历史还会禁用菜单。前者沿用选择码和顺序，
+        // 换掉整个菜单地址，让旧的 stream.m3u8、MP4 及 SDK 回传只命中旧会话。
+        let reference = catalog::episode(app, &menu.reference_episode_id).await?;
+        let mut choices = menu.choices()?;
+        issue_menu(app, who, &reference, &menu.origin, &id, &e.id, &mut choices).await?;
+        fntv::finish_source_switch(app, who, &catalog::film(app, &e.film_id).await?, &id).await?;
+        return playback::get(app, &id).await;
+    }
     if cached {
         // 发布 active_play_id 前完成转发协商，避免并发分片读到未就绪的直链。
         playback::fallback(app, who, &id, "headers").await?;
@@ -1123,19 +1229,8 @@ async fn activate(
         .execute(&mut *tx)
         .await?;
     // 显式选源使用本次播放独有的清单地址，重试复用它。RPC 原位换源沿用 stream.m3u8。
-    if matches!(action, Activation::ExplicitSwitch)
-        && choice.is_hls()
-        && !*app.forbid_proxy.borrow()
-    {
-        sqlx::query(
-            "INSERT INTO fntv_record_links(auth_hash,link_hash,menu_id,play_id) VALUES(?,?,?,?)",
-        )
-        .bind(&who.auth_hash)
-        .bind(hash(choice.switch_link(&id)))
-        .bind(&fresh.id)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
+    if matches!(action, Activation::ExplicitSwitch) && !*app.forbid_proxy.borrow() {
+        bind_switch_link(&mut tx, who, &fresh.id, &id, choice).await?;
     }
     if let Some(play) = &fresh.active_play_id {
         sqlx::query("UPDATE plays SET native_link_hash=? WHERE id=? AND auth_hash=? AND ended=0")
@@ -1217,8 +1312,6 @@ async fn create_menu(
     {
         return Ok(None);
     }
-    let id = guid(&[&random()]);
-    let token = random();
     let mut choices = Vec::new();
     for (index, file) in files.iter().enumerate() {
         let (target, _, source) = catalog::available(app, &who.user.id, &file.media.id).await?;
@@ -1233,8 +1326,8 @@ async fn create_menu(
             || kind.is_empty()
                 && net::valid_url(&target.url)
                     .is_ok_and(|url| url.path().to_ascii_lowercase().ends_with(".m3u8"));
-        let extension = if hls { "m3u8" } else { "mp4" };
-        let allow_client_direct = *app.forbid_proxy.borrow()
+        let direct_hls = *app.forbid_proxy.borrow();
+        let allow_client_direct = direct_hls
             && ((client_only && target.id == e.id)
                 || known.as_ref().map_or_else(
                     || {
@@ -1251,14 +1344,65 @@ async fn create_menu(
             resolution: String::new(),
             source: Some(file.source.clone()),
             media_url: target.url,
-            link: format!("{origin}/v/native-menu/{token}/{index}.{extension}"),
+            link: String::new(),
             kind,
             // 本次准备选中的兜底项、已观测为服务端受阻的 `.m3u8` 菜单项，以及尚未探测的备选 `.m3u8`
             // 获准按需走客户端直连兜底；已探测为正常的常规菜单项不会因后续上游故障自动变成跳转通道。
             client_only: allow_client_direct,
+            direct_first: (target.id == e.id).then_some(!hls || direct_hls),
         });
     }
-    let grouped = catalog::history_film_ids(app, &who.user.id, &e.film_id).await?;
+    let selected = choices
+        .iter()
+        .position(|choice| choice.episode_id == e.id)
+        .ok_or_else(|| Error::bad("当前播放源已不可用"))?;
+    require_menu_sources(app, who, &choices).await?;
+    issue_menu(app, who, e, origin, current_play, &e.id, &mut choices).await?;
+    Ok(Some(menu_payload(
+        &choices,
+        selected,
+        selected,
+        *app.forbid_proxy.borrow(),
+    )))
+}
+
+async fn bind_switch_link(
+    tx: &mut sqlx::SqliteConnection,
+    who: &Session<'_>,
+    menu: &str,
+    play: &str,
+    choice: &Choice,
+) -> Result<()> {
+    if choice.is_hls() {
+        sqlx::query(
+            "INSERT INTO fntv_record_links(auth_hash,link_hash,menu_id,play_id) VALUES(?,?,?,?)",
+        )
+        .bind(&who.auth_hash)
+        .bind(hash(choice.switch_link(play)))
+        .bind(menu)
+        .bind(play)
+        .execute(tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn issue_menu(
+    app: &App,
+    who: &Session<'_>,
+    reference: &Episode,
+    origin: &str,
+    current_play: &str,
+    active_episode: &str,
+    choices: &mut [Choice],
+) -> Result<()> {
+    let id = guid(&[&random()]);
+    let token = random();
+    for (index, choice) in choices.iter_mut().enumerate() {
+        let extension = if choice.is_hls() { "m3u8" } else { "mp4" };
+        choice.link = format!("{origin}/v/native-menu/{token}/{index}.{extension}");
+    }
+    let grouped = catalog::history_film_ids(app, &who.user.id, &reference.film_id).await?;
     let mut tx = app.db.begin_with("BEGIN IMMEDIATE").await?;
     let mut close = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
         "UPDATE fntv_playback_menus SET closed=1 WHERE auth_hash=",
@@ -1284,7 +1428,7 @@ async fn create_menu(
     .bind(hash(&token))
     .bind(&who.user.id)
     .bind(&who.auth_hash)
-    .bind(&e.id)
+    .bind(&reference.id)
     .bind(serde_json::to_string(&choices).unwrap())
     .bind(origin)
     .bind(current_play)
@@ -1292,11 +1436,24 @@ async fn create_menu(
     .bind(current_play)
     .execute(&mut *tx)
     .await?;
+    // 在备用 HLS 上从头播放时，Runner 用此独立链接发送切回原画的信号。
+    if active_episode != reference.id && !*app.forbid_proxy.borrow() {
+        let active = choices
+            .iter()
+            .find(|choice| choice.episode_id == active_episode)
+            .ok_or_else(|| Error::bad("当前播放源已不可用"))?;
+        bind_switch_link(&mut tx, who, &id, current_play, active).await?;
+    }
+    sqlx::query("UPDATE plays SET native_link_hash=? WHERE id=?")
+        .bind(hash(record_binding(&id, current_play)))
+        .bind(current_play)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
-    let selected = choices
-        .iter()
-        .position(|choice| choice.episode_id == e.id)
-        .ok_or_else(|| Error::bad("当前播放源已不可用"))?;
+    Ok(())
+}
+
+async fn require_menu_sources(app: &App, who: &Session<'_>, choices: &[Choice]) -> Result<()> {
     let allowed: std::collections::HashSet<_> = access::sources(app, &who.user.id)
         .await?
         .into_iter()
@@ -1309,24 +1466,18 @@ async fn create_menu(
     {
         return Err(Error::denied("播放来源使用范围已更新，请重新播放"));
     }
-    sqlx::query("UPDATE plays SET native_link_hash=? WHERE id=?")
-        .bind(hash(record_binding(&id, current_play)))
-        .bind(current_play)
-        .execute(&app.db)
-        .await?;
-    Ok(Some(menu_payload(
-        &choices,
-        selected,
-        selected,
-        *app.forbid_proxy.borrow(),
-    )))
+    Ok(())
 }
 
 fn direct_order(choices: &[Choice], reference: usize, direct_hls: bool) -> Vec<usize> {
-    // STRM 默认读取第一项。HLS 直链先放本次选择的来源，避免悄悄改源并串用续播位置。
-    // 原生 qualities 保持画质排序，其他直链来源也沿用原顺序；顺序由初始参考集固定。
+    // STRM 默认读取第一项，按签发时的参考来源置顶，原生 qualities 和选择码沿用原顺序。
+    // 旧菜单只为禁止转发的 HLS 置顶，继续按原规则解析已有的直链序号。
     let mut order: Vec<_> = (0..choices.len()).collect();
-    if direct_hls && choices[reference].is_hls() {
+    let original = &choices[reference];
+    if original
+        .direct_first
+        .unwrap_or_else(|| original.is_hls() && direct_hls)
+    {
         order.remove(reference);
         order.insert(0, reference);
     }
@@ -1339,7 +1490,7 @@ fn menu_payload(
     reference: usize,
     direct_hls: bool,
 ) -> PlaybackMenu {
-    let deliver_links = direct_hls || !choices[selected].is_hls();
+    let deliver_links = choices[selected].offers_direct_links(direct_hls);
     let direct_order = if deliver_links {
         direct_order(choices, reference, direct_hls)
     } else {
@@ -1374,7 +1525,8 @@ pub(crate) async fn current_link(
         return Ok(None);
     };
     let choice = menu.current_choice(app).await?;
-    Ok(Some(menu.delivery_link(app, &choice, play).await?))
+    let link = menu.delivery_link(app, &choice, play).await?;
+    Ok(Some(menu.start_link(app, &choice, &link)?))
 }
 
 /// 后续协商只沿用已签发菜单的兜底标记，不因本次探测失败临时放宽。
@@ -1395,6 +1547,20 @@ pub(crate) async fn client_only_delivery(
         .any(|choice| choice.client_only && choice.episode_id == e.id && choice.media_url == e.url))
 }
 
+async fn validate_alternative(
+    app: &App,
+    who: &Session<'_>,
+    menu: &Menu,
+    choice: &Choice,
+) -> Result<()> {
+    let episode = validate_choice(app, who, menu, choice).await?;
+    if let Some(info) = probe::cached(&episode) {
+        let client_only = choice.client_only && *app.forbid_proxy.borrow();
+        probe::require_native_available(&info, &episode.url, client_only)?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn payload_for_link(
     app: &App,
     who: &Session<'_>,
@@ -1403,22 +1569,34 @@ pub(crate) async fn payload_for_link(
     let Some((menu, selected)) = for_link(app, who, link).await? else {
         return Ok(None);
     };
-    let choices = menu.choices()?;
-    for choice in &choices {
-        validate_choice(app, who, &menu, choice).await?;
-    }
-    Ok(Some(menu_payload(
-        &choices,
+    menu.valid(who)?;
+    let direct_hls = *app.forbid_proxy.borrow();
+    let choices = if selected.offers_direct_links(direct_hls) {
+        // 直链选项已在激活前逐个确认。交付时集中复查使用范围，避免重复取链。
+        let choices = menu.choices()?;
+        require_menu_sources(app, who, &choices).await?;
         choices
-            .iter()
-            .position(|choice| choice.episode_id == selected.episode_id)
-            .unwrap_or(0),
-        choices
-            .iter()
-            .position(|choice| choice.episode_id == menu.reference_episode_id)
-            .ok_or_else(|| Error::bad("播放来源菜单已失效，请重新播放"))?,
-        *app.forbid_proxy.borrow(),
-    )))
+    } else {
+        // 原生 HLS 按签发的选择码换线，可直接省略失效备选，保留剩余选择码。
+        let mut visible = Vec::new();
+        for choice in menu.choices()? {
+            if choice.episode_id == selected.episode_id
+                || validate_alternative(app, who, &menu, &choice).await.is_ok()
+            {
+                visible.push(choice);
+            }
+        }
+        visible
+    };
+    let index = choices
+        .iter()
+        .position(|choice| choice.episode_id == selected.episode_id)
+        .ok_or_else(|| Error::bad("当前播放源已不可用"))?;
+    let reference = choices
+        .iter()
+        .position(|choice| choice.episode_id == menu.reference_episode_id)
+        .unwrap_or(index);
+    Ok(Some(menu_payload(&choices, index, reference, direct_hls)))
 }
 
 pub(crate) async fn record(app: &App, who: &Session<'_>, body: &Value) -> Result<bool> {
@@ -1629,7 +1807,8 @@ pub(crate) async fn selected(
     who: &Session<'_>,
     e: &Episode,
     body: &Value,
-    start_current: bool,
+    start: bool,
+    runner: bool,
 ) -> Result<Option<(Episode, String)>> {
     let (menu, choice) = if let Some(selection) = selection(body)? {
         let menu = Menu::latest(app, who, &e.id)
@@ -1637,14 +1816,14 @@ pub(crate) async fn selected(
             .ok_or_else(|| Error::bad("播放来源菜单已失效，请重新播放"))?;
         let choice = selection.resolve(app, &menu, &menu.choices()?)?.clone();
         (menu, choice)
-    } else if start_current {
+    } else if start {
         // Runner 有时退出后只发 play/play。上游直链不会再触发本站的媒体 GET，
         // 因此在显式起播时复用活动播放，或为已结束的播放签发新身份。
         let Some(menu) = Menu::latest(app, who, &e.id).await? else {
             return Ok(None);
         };
         let choice = menu.current_choice(app).await?;
-        if !choice.client_only || !choice.is_hls() {
+        if !(menu.position_reset || runner && choice.client_only && choice.is_hls()) {
             return Ok(None);
         }
         (menu, choice)
@@ -1652,8 +1831,38 @@ pub(crate) async fn selected(
         return Ok(None);
     };
     let target = validate_choice(app, who, &menu, &choice).await?;
+    // 激活会替换菜单中的播放并结束原会话。先校验客户端提交的单集身份。
+    fntv::validate_item_media(app, who, &text(body, "item_guid"), &target).await?;
+    if !start && choice.offers_direct_links(*app.forbid_proxy.borrow()) {
+        // STRM 只回传直链数组下标，删除中间项会把旧下标指向其他来源。
+        // 在替换播放前要求刷新，保留原会话和此前发出的菜单顺序。
+        for other in menu.choices()? {
+            if other.episode_id != target.id {
+                validate_alternative(app, who, &menu, &other)
+                    .await
+                    .map_err(|error| {
+                        Error(error.0, format!("{}。请退出并重新播放以刷新菜单", error.1))
+                    })?;
+            }
+        }
+    }
     let play = activate(app, who, &menu, &choice, Activation::ExplicitSwitch).await?;
+    let (menu, choice) = if menu.position_reset {
+        let renewed = Menu::latest(app, who, &target.id)
+            .await?
+            .filter(|menu| menu.active_play_id.as_ref() == Some(&play.id))
+            .ok_or_else(|| Error::bad("播放来源已切换，请重新选择"))?;
+        let choice = renewed.current_choice(app).await?;
+        (renewed, choice)
+    } else {
+        (menu, choice)
+    };
     let link = menu.delivery_link(app, &choice, &play.id).await?;
+    let link = if start {
+        menu.start_link(app, &choice, &link)?
+    } else {
+        link
+    };
     Ok(Some((target, link)))
 }
 
@@ -1718,7 +1927,7 @@ pub(crate) async fn rpc(app: &App, who: &Session<'_>, body: &Value) -> Result<Op
                     .execute(&app.db).await?;
             }
             return Ok(Some(
-                json!({"id":body["reqid"],"link":client_link(&target.delivery_link(*app.forbid_proxy.borrow()),if target.is_hls(){"hls"}else{"video"},*app.forbid_proxy.borrow())?}),
+                json!({"id":body["reqid"],"link":client_link(&target.delivery_link(*app.forbid_proxy.borrow()), target.is_hls() && !*app.forbid_proxy.borrow())?}),
             ));
         }
         "media.quit" => {

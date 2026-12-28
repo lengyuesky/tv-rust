@@ -15,6 +15,7 @@ pub enum NativeAction {
     Search,
     ContinueWatching,
     Item { id: String },
+    People { id: String },
     Seasons { id: String },
     Episodes { id: String },
     Streams { id: Option<String> },
@@ -58,12 +59,16 @@ pub struct CatalogItem {
     pub playable_id: String,
     pub media_id: String,
     pub episode_title: Option<String>,
+    #[serde(default)]
+    pub season_number: Option<u32>,
     pub episode_number: i64,
     pub episode_count: usize,
     pub poster_id: Option<String>,
     pub year: String,
     pub overview: String,
     pub favorite: bool,
+    #[serde(default)]
+    pub watched: bool,
     pub position: u64,
     pub available: bool,
     pub unavailable_reason: String,
@@ -84,6 +89,20 @@ pub enum CatalogEntry {
 pub struct CatalogPage {
     pub items: Vec<CatalogItem>,
     pub total: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PersonPage {
+    pub people: Vec<Person>,
+    pub total: usize,
+    pub offset: usize,
 }
 
 #[derive(Serialize, Deserialize)]

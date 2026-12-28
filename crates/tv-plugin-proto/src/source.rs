@@ -78,11 +78,21 @@ pub struct Line {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Episode {
     pub external_id: String,
+    /// 参与单集主键计算的稳定标题，兼容已有目录及旧宿主。
     pub title: String,
+    /// 可选的展示与集号匹配标题。用于区分旧版按位置生成的标题和真实集号。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_title: Option<String>,
     #[serde(default)]
     pub number: i64,
     #[serde(default)]
     pub playback_url: Option<String>,
+}
+
+impl Episode {
+    pub fn display_title(&self) -> &str {
+        self.display_title.as_deref().unwrap_or(&self.title)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

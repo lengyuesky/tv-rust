@@ -139,6 +139,8 @@ LunaTV 从 `0.2.0` 起提供订阅解析。插件识别包含 `api_site` 的 JSO
 
 宿主按需装载实例。`handle` 仅标识一次装载，插件重启或实例配置变化后重新装载。作品至少要提供 `external_id`、`title` 和 `kind`（`Movie` 或 `TV`）。每部作品最多 30 条线路，每条线路最多 3000 集。每条线路提供 `key`、`name`、`episodes`。每集提供 `external_id`、`title`、从 1 开始的 `number` 以及可选的 `playback_url`。请保持名称与顺序稳定，以延续旧版的影片和单集身份。
 
+单集的 `title` 参与主键计算。需要兼容旧标题时，可额外提供非空的 `display_title` 供展示和集号匹配。省略时宿主沿用 `title`。对于缺少标题的条目，请使用“未命名条目 1”等可辨识的占位名称，避免将线路内位置误作集号。
+
 静态媒体可直接填写 `playback_url`。留空时宿主在播放或探测前取链。`expires_at` 是 Unix 毫秒时间戳，省略时默认缓存 30 分钟。v1 接受能直接请求的 HTTP/HTTPS 媒体 URL，`media.headers` 必须为空。宿主在入库和取链完成时复核来源配置及插件代次，播放时继续执行账号授权和全局禁止转发策略。
 
 源插件通过 `HostClient::call_value("network/json", &json!({"url": url}))` 请求 `POST /v1/host/network/json`，响应是上游 JSON。宿主对每次重定向复查地址和私网限制，单次请求最多 15 秒、4 MiB。业务错误使用非 2xx 和 `{"error":{"code":"upstream","message":"上游暂不可用"}}`，消息中应去掉凭据和上游地址。
@@ -153,9 +155,14 @@ LunaTV 从 `0.2.0` 起提供订阅解析。插件识别包含 `api_site` 的 JSO
 
 请求标识绑定当前进程和本次外部请求，只能消费一次。宿主根据原请求完成登录、检索、授权、进度或播放操作。普通元数据返回 `{"data":...}`，由服务渲染客户端 JSON。登录令牌、封面、媒体、私密响应和错误返回 `{"ticket":"..."}`。服务应回传状态 204 和 `X-TV-Deliver: <ticket>`，由宿主直接交付原响应。请求取消、超时或完成时清理未消费的票据。具体路由和响应示例见 [飞牛插件](../plugins/services/fntv/src/lib.rs)。
 
+- `CatalogItem` 增加可选的 `season_number` 和 `watched`。缺省时飞牛显示第 1 季和未看。`watched` 表示当前账号手动设置的已看状态，独立于播放位置 `position`。飞牛列表以 `tags.watched` 的 `"1"` 和 `"0"` 筛选已看和未看。数据库 v9 新增 `fntv_watched` 表。[迁移脚本](../migrations/0009.sql)
+- `POST /v/api/v1/person/list/{id}` 对应 `{"operation":"people","id":"条目标识"}`。宿主校验来源权限，按 `page`、`page_size` 返回 `PersonPage { people, total, offset }`，每页最多 200 人。每人含 `id`、`name` 和 `role`，角色为 `director` 或 `actor`。
+- `CatalogItem.poster_id` 可能包含单张封面的临时凭证。插件应原样拼入 `/tv-poster/{poster_id}`。原生图片请求缺少登录头时，宿主复核签发服务、登录会话及来源权限。凭证自签发起有效一小时，退出登录后失效。
+- 飞牛搜索按作品跨页去重。`POST /v/api/v1/item/list` 带 `q` 时，若上游仍有后续页，`total` 用于提示客户端继续翻页，读到末页后返回实际的去重总数。所有参与搜索的来源都失败时返回 HTTP 503。
+
 飞牛插件用 `bitrate` 字段传递来源选择码，实际码率见媒体探测结果。播放期间刷新 `StreamList.choices` 时，宿主按已签发菜单的顺序返回仍可用的线路，并通过可选的 `SourceLine.selector` 提供原选择码。插件应优先使用该值，仅在字段缺省时调用 `selector(index)`，参数为从零开始的列表下标。移除失效线路后，客户端仍能用原选择码换源和上报进度。
 
-`PlaybackMenu.selected` 是 `options` 中的下标。按 `direct_order` 生成直链列表时，由插件将它转换为所选项在直链列表中的位置。各项继续使用 `MenuOption.selector`。
+`PlaybackMenu.selected` 是 `options` 中的下标。按 `direct_order` 生成直链列表时，由插件将它转换为所选项在直链列表中的位置。多来源 MP4 和禁止转发的 HLS 将起播项置于直链列表首位，各项沿用 `MenuOption.selector`。原生 HLS 的 `play/play` 返回本站相对路径，切到 MP4 时也沿用同一菜单的相对路径。
 
 在禁止转发的情况下，宿主可能为 Runner 2 的当前 HLS 来源直接交付上游地址。插件按原样渲染本站菜单地址，直链菜单必须包含空对象 `header: {}`。起播或切源返回的 `play_link` 可省略 `header`。宿主仅在 HTTP 200、`code=0`、媒体请求头为空且地址精确匹配时，将选中项的 `url` 或 `play_link` 替换为上游地址。该映射只在本次请求内有效。播放器回传完整地址时，宿主按登录会话和地址哈希定位原菜单与播放记录。
 

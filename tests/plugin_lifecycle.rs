@@ -130,7 +130,7 @@ async fn v7_subscriptions_keep_their_sources_and_permissions_after_migration() -
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&app.db)
         .await?;
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     let owners: std::collections::BTreeMap<String, String> =
         sqlx::query_as::<_, (String, String)>("SELECT id,plugin_id FROM subscriptions")
             .fetch_all(&app.db)
@@ -302,6 +302,7 @@ async fn issued_menu_requires_its_service_and_accepts_legacy_choices() -> anyhow
     let mut legacy: Vec<Value> = serde_json::from_str(&raw)?;
     for (index, choice) in legacy.iter_mut().enumerate() {
         choice.as_object_mut().unwrap().remove("source");
+        choice.as_object_mut().unwrap().remove("direct_first");
         choice["resolution"] = json!(format!("旧线路{index}"));
     }
     sqlx::query("UPDATE fntv_playback_menus SET choices=?")
@@ -316,7 +317,7 @@ async fn issued_menu_requires_its_service_and_accepts_legacy_choices() -> anyhow
         "POST",
         "/v/api/v1/stream",
         &admin,
-        json!({"media_guid":episode,"bitrate":choices[0]["bitrate"]}),
+        json!({"media_guid":episode,"bitrate":legacy[0]["bitrate"]}),
         200,
     )
     .await;

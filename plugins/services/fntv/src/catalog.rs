@@ -2,9 +2,34 @@
 
 use anyhow::Result;
 use serde_json::{Value, from_value, json};
-use tv_plugin_sdk::proto::native::{CatalogEntry, CatalogItem, CatalogPage, Library, NativeAction};
+use tv_plugin_sdk::proto::native::{
+    CatalogEntry, CatalogItem, CatalogPage, Library, NativeAction, PersonPage,
+};
 
 use crate::{media::resolution, text};
+
+pub(super) fn people(item_id: &str, page: PersonPage) -> Value {
+    let list = page
+        .people
+        .into_iter()
+        .enumerate()
+        .map(|(index, person)| {
+            let (job, department) = if person.role == "director" {
+                ("Director", "Directing")
+            } else {
+                ("Actor", "Acting")
+            };
+            json!({
+                "item_guid": item_id, "person_guid": person.id, "name": person.name,
+                "original_name": person.name, "job": job, "department": department,
+                "known_for_department": department, "order": page.offset + index + 1,
+                "trim_id": "", "imdb_id": "", "tmdb_id": 0, "profile_path": "", "biography": "",
+                "role": "", "gender": 0, "lan": "zh-CN", "also_know_as": ""
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({"total": page.total, "list": list})
+}
 
 pub(super) fn render(action: NativeAction, data: Value) -> Result<Value> {
     Ok(match action {
@@ -93,15 +118,21 @@ pub(super) fn row(item: CatalogItem) -> Value {
         .episode_title
         .map(|title| format!("{title}.{extension}"))
         .unwrap_or_default();
+    let season_number = item.season_number.unwrap_or(1);
+    let parent_title = if item.kind == "Episode" {
+        format!("第 {season_number} 季")
+    } else {
+        item.work_title.clone()
+    };
     json!({
         "guid": item.id, "title": item.title, "type": item.kind, "lan": "zh-CN",
         "tv_title": item.work_title,
-        "parent_title": if item.kind == "Episode" { "第 1 季" } else { &item.work_title },
+        "parent_title": parent_title,
         "original_title": item.work_title, "imdb_id": "", "trim_id": "",
         "poster": poster, "posters": poster, "backdrops": "", "vote_average": "0", "genres": [],
         "release_date": item.year, "overview": item.overview, "is_favorite": u8::from(item.favorite),
-        "is_watched": 0, "watched": 0, "watched_ts": item.position,
-        "season_number": 1, "episode_number": item.episode_number,
+        "is_watched": u8::from(item.watched), "watched": u8::from(item.watched), "watched_ts": item.position,
+        "season_number": season_number, "episode_number": item.episode_number,
         "number_of_seasons": u8::from(is_tv), "number_of_episodes": item.episode_count,
         "local_number_of_episodes": item.episode_count, "local_number_of_seasons": u8::from(is_tv),
         "can_play": u8::from(item.available && item.kind != "Season"), "play_error": item.unavailable_reason,

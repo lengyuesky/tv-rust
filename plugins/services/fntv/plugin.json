@@ -1,7 +1,7 @@
 {
   "id": "fntv",
   "name": "飞牛播放器服务",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "kind": "service",
   "protocol": 1,
   "description": "飞牛播放器协议适配服务",

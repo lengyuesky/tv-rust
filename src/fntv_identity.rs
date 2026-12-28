@@ -100,19 +100,9 @@ pub(crate) async fn preferred(app: &App, who: &Identity, work: &Work) -> Result<
 }
 
 pub(crate) async fn episode_guid(app: &App, film: &Film, episode: &Episode) -> Result<String> {
-    let Some(number) = catalog::episode_number(&episode.title) else {
+    let Some(number) = catalog::unique_episode_number(app, episode).await? else {
         return Ok(episode.id.clone());
     };
-    let duplicates = catalog::episodes(app, &film.id)
-        .await?
-        .into_iter()
-        .filter(|e| {
-            e.line_name == episode.line_name && catalog::episode_number(&e.title) == Some(number)
-        })
-        .count();
-    if duplicates != 1 {
-        return Ok(episode.id.clone());
-    }
     let work = work(app, film).await?;
     let id = guid(&["fntv-work-episode", &work.id, &number.to_string()]);
     sqlx::query("INSERT OR IGNORE INTO fntv_work_episodes VALUES(?,?,?)")
@@ -147,7 +137,8 @@ pub(crate) async fn matches_episode(
     let film = catalog::film(app, &episode.film_id).await?;
     if let Some((work, number)) = episode_work(app, item).await? {
         return Ok(Some(
-            work.group_key == key(&film) && catalog::episode_number(&episode.title) == Some(number),
+            work.group_key == key(&film)
+                && catalog::unique_episode_number(app, episode).await? == Some(number),
         ));
     }
     if let Some(work) = find(app, item).await? {

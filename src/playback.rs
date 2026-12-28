@@ -488,6 +488,42 @@ pub async fn remove_history(app: &App, user: &str, film_ids: &[String]) -> Resul
     tx.commit().await?;
     Ok(())
 }
+
+pub(crate) async fn reset_position(app: &App, who: &Identity, e: &catalog::Episode) -> Result<()> {
+    let (_, film, source) = catalog::authorized_episode(app, &who.user.id, &e.id).await?;
+    let _lock = app.native_switch_lock.lock().await;
+    let mut tx = app.db.begin_with("BEGIN IMMEDIATE").await?;
+    if !access::source_allowed_on(&mut tx, &who.user.id, &film.source_id).await? {
+        return Err(Error::denied(access::UNAUTHORIZED_SOURCE));
+    }
+    source.check_current(app, &mut tx).await?;
+    let reset = sqlx::query(
+        "UPDATE progress SET position=0,updated_at=? \
+         WHERE user_id=? AND film_id=? AND episode_id=? AND position<>0",
+    )
+    .bind(now())
+    .bind(&who.user.id)
+    .bind(&e.film_id)
+    .bind(&e.id)
+    .execute(&mut *tx)
+    .await?;
+    if reset.rows_affected() > 0 {
+        // 清零和禁用此前会话的写入必须同时生效。保留已退出会话的标记，
+        // 让只发送 play/play 的客户端也能识别本次重播并换用新的菜单。
+        sqlx::query(
+            "UPDATE plays SET recording_disabled=1 \
+             WHERE user_id=? AND episode_id=? AND expires_at>? AND recording_disabled=0",
+        )
+        .bind(&who.user.id)
+        .bind(&e.id)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn set_forbidden(app: &App, on: bool) -> Result<()> {
     sqlx::query("UPDATE settings SET value=? WHERE key='forbid_proxy'")
         .bind(if on { "true" } else { "false" })

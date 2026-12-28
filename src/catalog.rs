@@ -233,6 +233,26 @@ pub async fn switch_hint(app: &App, user: &str, target_id: &str, from_id: &str) 
     switch_episode_hint(app, user, target_id, from_id, &episode_id, None, position).await
 }
 
+/// 目录身份和换线必须对原线路使用相同的判定，重复集号只能用原始单集 ID。
+pub(crate) async fn unique_episode_number(app: &App, episode: &Episode) -> Result<Option<u32>> {
+    let Some(number) = episode_number(&episode.title) else {
+        return Ok(None);
+    };
+    let titles: Vec<String> = sqlx::query_scalar(
+        "SELECT title FROM episodes WHERE film_id=? AND line_name=? AND active=1",
+    )
+    .bind(&episode.film_id)
+    .bind(&episode.line_name)
+    .fetch_all(&app.db)
+    .await?;
+    let count = titles
+        .iter()
+        .filter(|title| episode_number(title) == Some(number))
+        .take(2)
+        .count();
+    Ok((count == 1).then_some(number))
+}
+
 pub async fn switch_episode_hint(
     app: &App,
     user: &str,
@@ -306,7 +326,7 @@ pub async fn switch_episode_hint(
             }
             matched_line.and_then(|matches| (matches.len() == 1).then(|| matches[0]))
         }
-    } else if let Some(number) = episode_number(&original.title) {
+    } else if let Some(number) = unique_episode_number(app, &original).await? {
         let mut lines = BTreeMap::<i64, Vec<&Episode>>::new();
         for e in &candidates {
             if episode_number(&e.title) == Some(number) {
@@ -343,7 +363,12 @@ pub async fn playback_sources(
     let current = film(app, id).await?;
     access::require_source(app, user, &current.source_id).await?;
     let status = if discover {
-        search_inner(app, user, &current.title, 1, None, refresh).await?["sources"].clone()
+        let mode = if refresh {
+            SearchMode::Refresh
+        } else {
+            SearchMode::Normal
+        };
+        search_inner(app, user, &current.title, 1, None, mode).await?["sources"].clone()
     } else {
         json!([])
     };
@@ -945,7 +970,12 @@ pub async fn ingest_work(app: &App, source: &Source, work: &Work, detailed: bool
             if !url.is_empty() {
                 net::valid_url(url)?;
             }
-            if ep.title.trim().is_empty() || ep.external_id.is_empty() || ep.number < 1 {
+            let display_title = ep.display_title();
+            if ep.title.trim().is_empty()
+                || display_title.trim().is_empty()
+                || ep.external_id.is_empty()
+                || ep.number < 1
+            {
                 return Err(Error::bad("插件返回的单集信息无效"));
             }
             let eid = guid(&[
@@ -957,18 +987,18 @@ pub async fn ingest_work(app: &App, source: &Source, work: &Work, detailed: bool
             ]);
             // 目录只带外部标识时，保留同一单集仍有效的取链及其探测记录。
             if url.is_empty() {
-                let cached = sqlx::query("UPDATE episodes SET line_order=?,active=1 WHERE id=? AND line_key=? AND external_id=? AND url_expires_at>? AND url<>''")
-                    .bind(order).bind(&eid).bind(&line.key).bind(&ep.external_id).bind(now()).execute(&mut *tx).await?;
+                let cached = sqlx::query("UPDATE episodes SET line_order=?,title=?,active=1 WHERE id=? AND line_key=? AND external_id=? AND url_expires_at>? AND url<>''")
+                    .bind(order).bind(display_title).bind(&eid).bind(&line.key).bind(&ep.external_id).bind(now()).execute(&mut *tx).await?;
                 if cached.rows_affected() != 0 {
                     continue;
                 }
             }
             sqlx::query("INSERT INTO episodes(id,film_id,line_name,line_order,title,number,url,line_key,external_id) \
-                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET line_order=excluded.line_order,\
+                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET line_order=excluded.line_order,title=excluded.title,\
                 probed_at=CASE WHEN episodes.url=excluded.url THEN episodes.probed_at ELSE 0 END,\
                 probe=CASE WHEN episodes.url=excluded.url THEN episodes.probe ELSE '{}' END,\
                 url=excluded.url,active=1,url_expires_at=NULL,line_key=excluded.line_key,external_id=excluded.external_id")
-                .bind(eid).bind(&id).bind(&line.name).bind(order).bind(&ep.title).bind(ep.number).bind(url)
+                .bind(eid).bind(&id).bind(&line.name).bind(order).bind(display_title).bind(ep.number).bind(url)
                 .bind(&line.key).bind(&ep.external_id).execute(&mut *tx).await?;
         }
     }
@@ -996,16 +1026,22 @@ pub async fn search(
     page: i64,
     source_filter: Option<&str>,
 ) -> Result<Value> {
-    search_inner(app, user, query, page, source_filter, false).await
+    search_inner(app, user, query, page, source_filter, SearchMode::Normal).await
 }
 
-async fn search_inner(
+pub(crate) enum SearchMode<'a> {
+    Normal,
+    Refresh,
+    Paged { remaining: &'a mut usize },
+}
+
+pub(crate) async fn search_inner(
     app: &App,
     user: &str,
     query: &str,
     page: i64,
     source_filter: Option<&str>,
-    refresh: bool,
+    mode: SearchMode<'_>,
 ) -> Result<Value> {
     let query = query.trim();
     if search_text(query).is_empty() || query.chars().count() > 100 || !(1..=500).contains(&page) {
@@ -1016,8 +1052,15 @@ async fn search_inner(
         .into_iter()
         .filter(|s| s.active() && source_filter.is_none_or(|id| s.id == id))
         .collect::<Vec<_>>();
+    // 飞牛翻页要重放前面的结果。单个来源故障时保留成功页，普通搜索仍可立即重试。
+    let paged = matches!(&mode, SearchMode::Paged { .. });
+    let prefix = if paged {
+        "search:v4:paged"
+    } else {
+        "search:v4"
+    };
     let key = format!(
-        "search:v4:{}",
+        "{prefix}:{}",
         hash(format!(
             "{query}|{page}|{}",
             enabled
@@ -1027,8 +1070,17 @@ async fn search_inner(
                 .join(",")
         ))
     );
-    if !refresh && let Some(v) = app.cache_get(&key).await? {
+    if !matches!(mode, SearchMode::Refresh)
+        && let Some(v) = app.cache_get(&key).await?
+    {
         return filter_search(app, user, v).await;
+    }
+    if let SearchMode::Paged { remaining } = mode
+        && !enabled.is_empty()
+    {
+        *remaining = remaining.checked_sub(1).ok_or_else(|| {
+            Error::bad("搜索页跨度过大，已达到单次补查上限，请从前页继续或缩小搜索范围")
+        })?;
     }
     let results = stream::iter(enabled.into_iter().map(|s| async move {
         let result = async {
@@ -1087,11 +1139,13 @@ async fn search_inner(
         }
     }
     items.sort_by(compare_search_items);
+    let cacheable = if paged {
+        status.iter().any(|source| source["ok"] == true)
+    } else {
+        status.iter().all(|source| source["ok"] == true)
+    };
     let result = json!({"items":items,"sources":status,"page":page,"has_more":more});
-    if result["sources"]
-        .as_array()
-        .is_some_and(|entries| entries.iter().all(|v| v["ok"] == true))
-    {
+    if cacheable {
         app.cache_put(&key, &result, 180).await?;
     }
     filter_search(app, user, result).await

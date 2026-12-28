@@ -113,16 +113,21 @@ fn parse_lines(value: &Value) -> Vec<Line> {
             if valid_url(url).is_err() {
                 continue;
             }
-            // 数据库单集身份依赖有效条目的顺序。实际集号由宿主匹配时从标题识别。
+            // 空标签沿用旧版身份名，展示名明确标示缺失，防止用线路内序号跨线匹配。
             let number = episodes.len() as i64 + 1;
-            let title = if label.trim().is_empty() {
-                format!("第 {number} 集")
+            let label = label.trim();
+            let (title, display_title) = if label.is_empty() {
+                (
+                    format!("第 {number} 集"),
+                    Some(format!("未命名条目 {number}")),
+                )
             } else {
-                label.trim().chars().take(200).collect()
+                (label.chars().take(200).collect(), None)
             };
             episodes.push(Episode {
                 external_id: number.to_string(),
                 title,
+                display_title,
                 number,
                 playback_url: Some(url.to_owned()),
             });
@@ -184,7 +189,7 @@ pub fn parse_work(api: &str, detail: &str, value: &Value) -> Option<Work> {
     let has_numbered_episode = lines
         .iter()
         .flat_map(|line| &line.episodes)
-        .any(|ep| episode_number(&ep.title).is_some());
+        .any(|ep| episode_number(ep.display_title()).is_some());
     let is_tv = tv_category || (max_episodes > 1 && (!movie_category || has_numbered_episode));
     let kind = if is_tv { "TV" } else { "Movie" };
     Some(Work {

@@ -1,7 +1,7 @@
 {
   "id": "lunatv",
   "name": "LunaTV 影视源",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "kind": "source",
   "protocol": 1,
   "description": "兼容 api_site / MacCMS JSON API 的影视源适配器",

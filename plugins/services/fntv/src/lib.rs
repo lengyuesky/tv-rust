@@ -3,6 +3,7 @@
 #![recursion_limit = "256"]
 
 mod catalog;
+mod languages;
 mod media;
 
 use anyhow::{Context, Result, ensure};
@@ -116,7 +117,11 @@ fn route(method: &Method, path: &str) -> NativeAction {
         };
         match endpoint {
             "search/list" => Search,
-            "user/info" | "task/running" => Identify,
+            "user/info"
+            | "task/running"
+            | "sys/fn"
+            | "server/info"
+            | "server/getAppAuthorizedDir" => Identify,
             "mediadb/list" => Libraries,
             "mediadb/sum" => Summary,
             "play/list" => ContinueWatching,
@@ -151,6 +156,10 @@ fn route(method: &Method, path: &str) -> NativeAction {
             "/v/api/v1/play/info" => Prepare,
             "/v/api/v1/stream" | "/v/api/v1/stream/directLink" => Stream,
             "/v/api/v1/play/play" => Start,
+            _ if *method == Method::POST => match path.rsplit_once('/') {
+                Some(("/v/api/v1/person/list", id)) if !id.is_empty() => People { id: id.into() },
+                _ => Missing,
+            },
             _ => Missing,
         }
     }
@@ -163,10 +172,20 @@ fn render(action: NativeAction, path: &str, data: Value) -> Result<Value> {
             "/v/api/v1/user/info" => json!({
                 "guid": data["id"], "username": data["username"], "is_admin": u8::from(data["admin"] == true)
             }),
+            "/v/api/v1/server/info" => json!({
+                "guid": text(&data, "server_id"), "name": "TV Rust", "lan": "zh-CN",
+                "supported_languages": ["zh-CN"], "default_language": "zh-CN",
+                "file_monitor": 0, "gpu_acc": 0, "cpu_allow_decoding": 0, "direct_link_enable": 1
+            }),
+            // TV Rust 提供网络视频源，NAS 设备信息和本地媒体目录均为空。
+            "/v/api/v1/sys/fn" => json!({}),
+            "/v/api/v1/server/getAppAuthorizedDir" => json!([]),
             "/v/api/v1/tag/list" => json!({
                 "genres":[], "resolutions":[], "color_range":[], "audio_type":[],
                 "locate":[], "decades":[], "recognition_status":[]
             }),
+            "/v/api/v1/tag/iso6391" => languages::table(2),
+            "/v/api/v1/tag/iso6392" => languages::table(3),
             _ => json!([]),
         },
         Libraries
@@ -179,6 +198,7 @@ fn render(action: NativeAction, path: &str, data: Value) -> Result<Value> {
         | Episodes { .. }
         | Items
         | Favorites => catalog::render(action, data)?,
+        People { id } => catalog::people(&id, serde_json::from_value(data)?),
         GetPreference => {
             json!({"key": data["key"], "mdb_guid": data["library_id"], "value": data["value"]})
         }

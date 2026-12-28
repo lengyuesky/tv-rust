@@ -1,4 +1,4 @@
-//! 影视源分类和宿主跨来源匹配共用的单集标题识别规则。
+//! 影视源分类和宿主跨来源匹配共用的季集标题识别规则。
 
 pub fn clean(s: String) -> String {
     static TAG: std::sync::LazyLock<regex::Regex> =
@@ -115,6 +115,21 @@ pub fn episode_number(label: &str) -> Option<u32> {
     let normalized = strip_episode_suffixes(label);
     let captures = LABEL.captures(normalized.trim())?;
     let number = captures.iter().skip(1).flatten().next()?.as_str();
+    parse_number(number)
+}
+
+pub fn season_number(title: &str) -> Option<u32> {
+    static SUFFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)(?:第\s*([0-9零〇一二两三四五六七八九十百千]+)\s*季|\bseason\s+([0-9]+))(?:\s*[)）\]】])?$",
+        )
+        .unwrap()
+    });
+    let captures = SUFFIX.captures(title.trim())?;
+    parse_number(captures.iter().skip(1).flatten().next()?.as_str())
+}
+
+fn parse_number(number: &str) -> Option<u32> {
     if let Ok(n) = number.parse::<u32>() {
         return (n > 0 && n <= 9999).then_some(n);
     }

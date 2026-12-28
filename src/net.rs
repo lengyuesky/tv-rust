@@ -10,18 +10,24 @@ use std::{
 };
 use url::Url;
 
-type ClientKey = (String, u16, Vec<SocketAddr>);
+type ClientKey = (String, u16, Vec<SocketAddr>, bool);
 
 #[derive(Default)]
 pub(crate) struct Clients(Mutex<HashMap<ClientKey, (Instant, reqwest::Client)>>);
 
 impl Clients {
-    fn get(&self, host: &str, port: u16, addrs: &[SocketAddr]) -> Result<reqwest::Client> {
+    fn get(
+        &self,
+        host: &str,
+        port: u16,
+        addrs: &[SocketAddr],
+        identity: bool,
+    ) -> Result<reqwest::Client> {
         // 调用方每次先重新解析、验证地址；只有 DNS 结果相同时才复用固定地址的连接池。
         let mut addresses = addrs.to_vec();
         addresses.sort_unstable();
         addresses.dedup();
-        let key = (host.to_owned(), port, addresses);
+        let key = (host.to_owned(), port, addresses, identity);
         let mut clients = self.0.lock().unwrap();
         clients.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(60));
         if let Some((at, client)) = clients.get_mut(&key) {
@@ -30,6 +36,10 @@ impl Clients {
         }
         let client = reqwest::Client::builder()
             .no_proxy()
+            .gzip(!identity)
+            .brotli(!identity)
+            .deflate(!identity)
+            .zstd(!identity)
             .redirect(reqwest::redirect::Policy::none())
             .resolve_to_addrs(host, addrs)
             .connect_timeout(Duration::from_secs(7))
@@ -93,6 +103,25 @@ pub async fn request(
     input: &str,
     headers: &HeaderMap,
 ) -> Result<reqwest::Response> {
+    request_inner(app, method, input, headers, false).await
+}
+
+// 补齐容器的原始字节时保留 Content-Encoding，调用方会拒绝经过压缩的响应。
+pub(crate) async fn original_range(
+    app: &App,
+    input: &str,
+    headers: &HeaderMap,
+) -> Result<reqwest::Response> {
+    request_inner(app, Method::GET, input, headers, true).await
+}
+
+async fn request_inner(
+    app: &App,
+    method: Method,
+    input: &str,
+    headers: &HeaderMap,
+    identity: bool,
+) -> Result<reqwest::Response> {
     let mut url = valid_url(input)?;
     for _ in 0..6 {
         let host = url.host_str().unwrap().trim_matches(['[', ']']).to_owned();
@@ -116,11 +145,14 @@ pub async fn request(
                 "上游地址指向受限网络；内网源需在部署时显式启用 TV_ALLOW_PRIVATE_UPSTREAM",
             ));
         }
-        let client = app.upstream_clients.get(&host, port, &addrs)?;
+        let client = app.upstream_clients.get(&host, port, &addrs, identity)?;
         let mut attempt = 0;
         let started = Instant::now();
         let response = loop {
             let mut req = client.request(method.clone(), url.clone());
+            if identity {
+                req = req.header("accept-encoding", "identity");
+            }
             for key in [
                 "range",
                 "if-range",

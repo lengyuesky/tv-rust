@@ -11,6 +11,16 @@ use std::{
     time::Duration,
 };
 
+mod mp4;
+
+const SAMPLE_BYTES: u64 = 512 * 1024;
+const MAX_SPARSE_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+const INSPECT_TIMEOUT: Duration = Duration::from_secs(14);
+const FFPROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const MP4_PROBE_VERSION: u8 = 4;
+
+type Sample = (u64, Vec<u8>);
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct MediaInfo {
     #[serde(default)]
@@ -107,9 +117,13 @@ async fn chunk(app: &App, url: &str, range: &str) -> Result<(Vec<u8>, String, He
     }
     let url = r.url().to_string();
     let headers = r.headers().clone();
-    Ok((net::bytes(r, 512 * 1024, true).await?, url, headers))
+    Ok((
+        net::bytes(r, SAMPLE_BYTES as usize, true).await?,
+        url,
+        headers,
+    ))
 }
-async fn local_probe(prefix: Vec<u8>, tail: Option<(u64, Vec<u8>)>) -> Result<Value> {
+async fn local_probe(prefix: Vec<u8>, samples: Vec<Sample>) -> Result<Value> {
     // 部分 HLS 分片前置 PNG/JPEG/GIF/WebP/BMP 图片头，自动识别会只看到小图片。
     // 连续五个 TS 同步字节确认媒体容器后，交给 MPEG-TS 解复用器识别实际视频。
     let image_ts = image_prefix(&prefix)
@@ -121,7 +135,7 @@ async fn local_probe(prefix: Vec<u8>, tail: Option<(u64, Vec<u8>)>) -> Result<Va
         .suffix(".media")
         .tempfile()?;
     file.write_all(&prefix)?;
-    if let Some((offset, bytes)) = tail {
+    for (offset, bytes) in samples {
         file.seek(SeekFrom::Start(offset))?;
         file.write_all(&bytes)?;
     }
@@ -150,7 +164,7 @@ async fn probe_file(
         command.args(["-f", format]);
     }
     let output = tokio::time::timeout(
-        Duration::from_secs(6),
+        FFPROBE_TIMEOUT,
         command
             .args([
                 "-v",
@@ -245,6 +259,7 @@ fn media_duration(v: &Value) -> f64 {
         .unwrap_or(0.0)
 }
 async fn inspect(app: &App, e: &Episode) -> Result<MediaInfo> {
+    let started = tokio::time::Instant::now();
     let looks_m3u8 =
         net::valid_url(&e.url).is_ok_and(|url| url.path().to_ascii_lowercase().ends_with(".m3u8"));
     let (prefix, mut base, headers) = if looks_m3u8 {
@@ -311,7 +326,7 @@ async fn inspect(app: &App, e: &Episode) -> Result<MediaInfo> {
             {
                 data.extend(b);
             }
-            match local_probe(data, None).await {
+            match local_probe(data, Vec::new()).await {
                 Ok(v) => info.streams = v["streams"].as_array().cloned().unwrap_or_default(),
                 Err(error) if error.1.contains("返回图片") => info.warning = error.1,
                 _ => {}
@@ -321,26 +336,32 @@ async fn inspect(app: &App, e: &Episode) -> Result<MediaInfo> {
         if is_web_page(&prefix, &headers) {
             return Err(Error::bad(WEB_PAGE));
         }
-        info.kind = if prefix.get(4..8) == Some(b"ftyp") {
-            "mp4"
+        let is_mp4 = prefix.get(4..8) == Some(b"ftyp");
+        if is_mp4 {
+            info.probe_version = MP4_PROBE_VERSION;
+            info.kind = "mp4".into();
         } else {
-            "video"
+            info.kind = "video".into();
         }
-        .into();
-        let mut tail = None;
-        if info.size > 512 * 1024 && info.size < 128 * 1024 * 1024 * 1024 {
-            let offset = info.size - 512 * 1024;
-            if let Ok((bytes, _, h)) = chunk(app, &e.url, &format!("bytes={offset}-")).await {
+        let mut samples = Vec::new();
+        if (SAMPLE_BYTES + 1..MAX_SPARSE_BYTES).contains(&info.size) {
+            let offset = info.size - SAMPLE_BYTES;
+            if is_mp4 {
+                // 给本地探测保留时间，读取超时时使用已取得的采样。
+                let deadline = started + INSPECT_TIMEOUT - FFPROBE_TIMEOUT;
+                samples = mp4::samples(app, &base, info.size, &headers, &prefix, deadline).await;
+            } else if let Ok((bytes, _, h)) = chunk(app, &e.url, &format!("bytes={offset}-")).await
+            {
                 let expected = format!("bytes {offset}-");
                 if h.get("content-range")
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|s| s.starts_with(&expected))
                 {
-                    tail = Some((offset, bytes));
+                    samples.push((offset, bytes));
                 }
             }
         }
-        match local_probe(prefix, tail).await {
+        match local_probe(prefix, samples).await {
             Ok(v) => {
                 info.duration = media_duration(&v);
                 info.streams = v["streams"].as_array().cloned().unwrap_or_default();
@@ -365,6 +386,11 @@ pub(crate) fn cached(e: &Episode) -> Option<MediaInfo> {
     last_known(e).filter(|info| {
         let ttl = if deterministic_failure(info) {
             86400
+        } else if info.kind == "mp4"
+            && info.probe_version < MP4_PROBE_VERSION
+            && (SAMPLE_BYTES + 1..MAX_SPARSE_BYTES).contains(&info.size)
+        {
+            return false;
         } else {
             21600
         };
@@ -550,7 +576,7 @@ async fn get_inner(app: &App, e: &Episode, refresh: bool) -> Result<MediaInfo> {
     if !refresh && let Some(v) = cached(&fresh) {
         return settled(v);
     }
-    let result = tokio::time::timeout(Duration::from_secs(14), inspect(app, &fresh)).await;
+    let result = tokio::time::timeout(INSPECT_TIMEOUT, inspect(app, &fresh)).await;
     let info = match result {
         Ok(Ok(v)) => v,
         Ok(Err(error)) if error.1 == WEB_PAGE || error.1 == IMAGE => {
