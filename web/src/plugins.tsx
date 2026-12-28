@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
+  Download,
   Loader2,
   MonitorPlay,
   Plus,
@@ -10,6 +11,7 @@ import {
 import { api } from "./api";
 import { Busy, Confirm, Modal, Notice, clearToasts, toast } from "./ui";
 import { InstallDialog } from "./plugin-install";
+import { installUpdates, type PluginUpdate } from "./plugin-updates";
 import "./plugins.css";
 
 type Field = {
@@ -46,6 +48,7 @@ export type ClientService = {
 };
 
 type Overview = { plugins: Plugin[]; index_url: string };
+type UpdateCheck = { updates: PluginUpdate[]; error?: string };
 const statusLabel = {
   ready: "运行中",
   starting: "启动中",
@@ -137,6 +140,43 @@ export function PluginsPage({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
+  const [check, setCheck] = useState<UpdateCheck>();
+  const [progress, setProgress] = useState("");
+  const batch = useRef<AbortController | null>(null);
+  const verified = useRef<Overview | null>(null);
+
+  const local = overview?.plugins.filter((p) => p.origin === "local") ?? [];
+  const versions = local
+    .map((p) => [p.id, p.kind, p.version].join(":"))
+    .join(",");
+  const installed = new Map(local.map((p) => [p.id, p]));
+  const updates = new Map<string, PluginUpdate>();
+  for (const target of check?.updates ?? []) {
+    const plugin = installed.get(target.id);
+    if (
+      plugin?.kind === target.kind &&
+      plugin.version === target.expected_version
+    )
+      updates.set(target.id, target);
+  }
+
+  // 只在进入页面、手动刷新或已装版本变化时读取远程目录。
+  useEffect(() => {
+    setCheck(undefined);
+    if (!versions) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    api("/plugins/updates", "GET", undefined, false, signal)
+      .then((result) => {
+        if (!signal.aborted) setCheck(result);
+      })
+      .catch((cause) => {
+        if (!signal.aborted) setCheck({ updates: [], error: cause.message });
+      });
+    return () => controller.abort();
+  }, [versions, overview?.index_url, reload]);
+
+  useEffect(() => () => batch.current?.abort(), []);
 
   // 打开表单或执行写操作时暂停轮询，防止旧请求覆盖操作后的状态。
   useEffect(() => {
@@ -147,14 +187,12 @@ export function PluginsPage({
     async function load() {
       let delay = 15000;
       try {
-        const result: Overview = await api(
-          "/plugins",
-          "GET",
-          undefined,
-          false,
-          signal,
-        );
+        // 批量更新后，首次轮询沿用刚核对过的安装状态。
+        const result: Overview =
+          verified.current ??
+          (await api("/plugins", "GET", undefined, false, signal));
         if (signal.aborted) return;
+        verified.current = null;
         if (result.plugins.some((p) => p.status === "starting")) delay = 2000;
         setOverview(result);
         setLoadError("");
@@ -176,6 +214,74 @@ export function PluginsPage({
     setError("");
   }
   const close = () => show(null);
+
+  function refresh() {
+    setError("");
+    setReload((n) => n + 1);
+  }
+
+  async function updateAll() {
+    if (busy || batch.current || !updates.size) return;
+    const controller = new AbortController();
+    batch.current = controller;
+    const { signal } = controller;
+    const targets = Array.from(updates.values());
+    clearToasts();
+    setBusy(true);
+    setError("");
+    try {
+      const failures = await installUpdates(targets, signal, (id, position) => {
+        setProgress(
+          `正在更新 ${position}/${targets.length} · ${installed.get(id)?.name ?? id}`,
+        );
+      });
+      // 安装时断开连接，宿主仍会完成切换。按实际装载的版本确认结果。
+      setProgress("正在核对安装版本…");
+      const current: Overview = await api(
+        "/plugins",
+        "GET",
+        undefined,
+        false,
+        signal,
+      );
+      if (signal.aborted) return;
+      verified.current = current;
+      const plugins = new Map(current.plugins.map((p) => [p.id, p]));
+      const problems: string[] = [];
+      for (const target of targets) {
+        const plugin = plugins.get(target.id);
+        if (
+          plugin?.origin === "local" &&
+          plugin.kind === target.kind &&
+          plugin.version === target.version &&
+          plugin.status === (plugin.enabled ? "ready" : "stopped")
+        )
+          continue;
+        const message =
+          failures.get(target.id) ?? `未能确认版本 ${target.version}`;
+        problems.push(
+          `${installed.get(target.id)?.name ?? target.id} · ${message}`,
+        );
+      }
+      if (problems.length) {
+        const count = targets.length - problems.length;
+        setError(
+          [`已更新 ${count}/${targets.length} 个插件`, ...problems].join("\n"),
+        );
+      } else {
+        toast(`已更新 ${targets.length} 个插件`);
+      }
+    } catch (cause) {
+      if (!signal.aborted) {
+        setError(`更新中断，请重新检查更新。${(cause as Error).message}`);
+        setReload((n) => n + 1);
+      }
+    } finally {
+      batch.current = null;
+      setProgress("");
+      setBusy(false);
+    }
+  }
 
   async function apply(
     plugin: Plugin,
@@ -204,32 +310,72 @@ export function PluginsPage({
   return (
     <>
       <div className="section-title plugin-heading">
-        <h2>
-          已安装插件
+        <div>
+          <h2>
+            已安装插件
+            <button
+              className="icon-button"
+              aria-label="刷新插件状态并检查更新"
+              title="刷新插件状态并检查更新"
+              disabled={busy}
+              onClick={refresh}
+            >
+              <RefreshCw
+                size={16}
+                className={busy && !progress ? "spin" : ""}
+              />
+            </button>
+          </h2>
+          {versions && !check?.error && !loadError && (
+            <p className="plugin-update-status" role="status">
+              {progress ||
+                (!check
+                  ? "正在检查更新…"
+                  : updates.size
+                    ? "更新期间，相关服务可能短暂中断。"
+                    : "当前目录暂无可用更新")}
+            </p>
+          )}
+        </div>
+        <div className="plugin-toolbar">
+          {versions && (
+            <button
+              className="outline"
+              disabled={busy || !!loadError || !updates.size}
+              onClick={() => void updateAll()}
+            >
+              {progress ? (
+                <Loader2 size={16} className="spin" />
+              ) : (
+                <Download size={16} />
+              )}
+              一键更新{updates.size > 0 && `（${updates.size}）`}
+            </button>
+          )}
           <button
-            className="icon-button"
-            aria-label="刷新插件状态"
+            className="primary"
             disabled={busy}
-            onClick={() => setReload((n) => n + 1)}
+            onClick={() => show({ action: "install" })}
           >
-            {busy ? (
-              <Loader2 size={16} className="spin" />
-            ) : (
-              <RefreshCw size={16} />
-            )}
+            <Plus size={16} />
+            安装插件
           </button>
-        </h2>
-        <button
-          className="primary"
-          disabled={busy}
-          onClick={() => show({ action: "install" })}
-        >
-          <Plus size={16} />
-          安装插件
-        </button>
+        </div>
       </div>
       {loadError && <Notice kind="error">{loadError}</Notice>}
-      {error && !dialog && <Notice kind="error">{error}</Notice>}
+      {check?.error && (
+        <Notice kind="error">
+          检查更新失败。{check.error}
+          <button className="inline-action" disabled={busy} onClick={refresh}>
+            重试
+          </button>
+        </Notice>
+      )}
+      {error && !dialog && (
+        <Notice kind="error">
+          <span className="plugin-errors">{error}</span>
+        </Notice>
+      )}
       {!overview && !loadError && <Busy />}
       {overview && !overview.plugins.length && (
         <Notice>
@@ -258,7 +404,15 @@ export function PluginsPage({
                 </span>
               </h3>
               <p>
-                {plugin.id} · v{plugin.version} · {originLabel[plugin.origin]}
+                {plugin.id} · v{plugin.version}
+                {updates.has(plugin.id) && (
+                  <strong className="plugin-update-version">
+                    {" → v"}
+                    {updates.get(plugin.id)?.version}
+                  </strong>
+                )}
+                {" · "}
+                {originLabel[plugin.origin]}
               </p>
               <small>
                 {plugin.kind === "source"

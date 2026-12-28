@@ -5,10 +5,11 @@ use axum::{
     http::{HeaderMap, Method},
 };
 use flate2::read::GzDecoder;
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File, Permissions},
     io::{self, Read},
     os::unix::fs::PermissionsExt,
@@ -62,7 +63,7 @@ fn validate_index(index: &Value) -> Result<()> {
         for candidate in entry["versions"].as_array().ok_or_else(bad)? {
             let version = candidate["version"].as_str().ok_or_else(bad)?;
             let protocol = candidate["protocol"].as_u64().ok_or_else(bad)?;
-            if semver::Version::parse(version).is_err()
+            if Version::parse(version).is_err()
                 || protocol == 0
                 || !versions.insert((version, protocol))
             {
@@ -73,6 +74,61 @@ fn validate_index(index: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn newer_stable(installed: &Version, target: &str) -> Option<Version> {
+    let target = Version::parse(target).ok()?;
+    // SemVer 的构建标记只用于标识安装包，不参与升级顺序。
+    (target.pre.is_empty() && target.cmp_precedence(installed).is_gt()).then_some(target)
+}
+
+fn latest_update<'a>(installed: &str, versions: &'a [Value]) -> Option<&'a Value> {
+    let current = Version::parse(installed).ok()?;
+    versions
+        .iter()
+        .filter(|candidate| candidate["protocol"] == PROTOCOL_VERSION)
+        .filter_map(|candidate| {
+            let version = newer_stable(&current, candidate["version"].as_str()?)?;
+            Some((version, candidate))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp_precedence(b))
+        .map(|(_, candidate)| candidate)
+}
+
+pub(super) async fn updates(app: &App) -> Result<Value> {
+    let index = index(app).await?;
+    let entries: HashMap<_, _> = index["plugins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some((entry["id"].as_str()?, entry)))
+        .collect();
+    // 网络读取在锁外完成，版本快照只取本地安装包，包括管理员已停用的插件。
+    let installed = {
+        let _guard = app.plugin_store.changes.lock().await;
+        app.plugins.statuses().await
+    };
+    let mut updates = Vec::new();
+    for info in installed.into_iter().filter(|info| info.origin == "local") {
+        let Some(entry) = entries.get(info.id.as_str()) else {
+            continue;
+        };
+        if entry["kind"] != json!(info.kind) {
+            continue;
+        }
+        let Some(candidate) = entry["versions"]
+            .as_array()
+            .and_then(|versions| latest_update(&info.version, versions))
+        else {
+            continue;
+        };
+        updates.push(json!({
+            "id": info.id, "kind": info.kind, "expected_version": info.version,
+            "version": candidate["version"], "url": candidate["url"],
+            "size": candidate["size"], "sha256": candidate["sha256"]
+        }));
+    }
+    Ok(json!({"updates": updates}))
 }
 
 fn expected_digest(data: &Value) -> Result<(&str, u64)> {
@@ -86,6 +142,43 @@ fn expected_digest(data: &Value) -> Result<(&str, u64)> {
         return Err(bad());
     }
     Ok((sha, size))
+}
+
+#[derive(Deserialize)]
+struct UpdateRequest {
+    id: String,
+    kind: PluginKind,
+    version: String,
+    expected_version: String,
+}
+
+impl UpdateRequest {
+    fn parse(data: &Value) -> Result<Option<Self>> {
+        if data.get("expected_version").is_none() {
+            return Ok(None);
+        }
+        let request = Self::deserialize(data)
+            .map_err(|_| Error::bad("更新请求需要插件标识、类型、已装版本和目标版本"))?;
+        expected_digest(data)?;
+        let installed = Version::parse(&request.expected_version)
+            .map_err(|_| Error::bad("已装插件版本无效，请重新检查更新"))?;
+        if newer_stable(&installed, &request.version).is_none() {
+            return Err(Error::bad("更新目标必须是比已装版本更新的稳定版"));
+        }
+        Ok(Some(request))
+    }
+
+    async fn check_installed(&self, app: &App) -> Result<()> {
+        if !app.plugins.statuses().await.iter().any(|entry| {
+            entry.origin == "local"
+                && entry.id == self.id
+                && entry.kind == self.kind
+                && entry.version == self.expected_version
+        }) {
+            return Err(Error::bad("本地插件或已装版本已变更，请重新检查更新"));
+        }
+        Ok(())
+    }
 }
 
 async fn download(app: &App, data: &Value) -> Result<Bytes> {
@@ -103,6 +196,10 @@ pub(super) async fn preview(
     data: Value,
     upload: Option<Bytes>,
 ) -> Result<Value> {
+    let update = UpdateRequest::parse(&data)?;
+    if let Some(request) = &update {
+        request.check_installed(app).await?;
+    }
     let bytes = match upload {
         Some(data) => data,
         None => tokio::time::timeout(Duration::from_secs(90), download(app, &data))
@@ -147,6 +244,10 @@ pub(super) async fn preview(
     .await
     .map_err(|_| Error::bad("解压插件包失败"))??;
     let _changes = app.plugin_store.changes.lock().await;
+    // 下载期间可能发生升级、回滚或卸载。复核后再保存安装阶段使用的清单快照。
+    if let Some(request) = update {
+        request.check_installed(app).await?;
+    }
     let installed = app.plugins.manifest(&manifest.id).await;
     if installed
         .as_ref()
@@ -444,6 +545,22 @@ async fn swap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updates_compare_stable_semver_precedence_for_the_current_protocol() {
+        let versions = [
+            json!({"version":"2.0.0-beta.1", "protocol":PROTOCOL_VERSION}),
+            json!({"version":"1.10.0+linux", "protocol":PROTOCOL_VERSION}),
+            json!({"version":"1.9.9", "protocol":PROTOCOL_VERSION}),
+            json!({"version":"3.0.0", "protocol":PROTOCOL_VERSION + 1}),
+        ];
+        for installed in ["1.9.8", "1.10.0-rc.1"] {
+            assert_eq!(latest_update(installed, &versions), Some(&versions[1]));
+        }
+        for installed in ["1.10.0", "1.10.0+another", "1.11.0"] {
+            assert!(latest_update(installed, &versions).is_none());
+        }
+    }
 
     #[test]
     fn interrupted_swap_restores_the_correct_pair_of_versions() -> anyhow::Result<()> {

@@ -229,6 +229,78 @@ async fn failed_upgrade_preserves_process_and_rollback_target() -> anyhow::Resul
 }
 
 #[tokio::test]
+async fn one_click_update_requires_the_installed_version_and_preserves_disabled_state()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (app, admin) = initialized(dir.path()).await?;
+    // 旧包缺少必填设置，安装后即停用。新版移除此设置，仍应保留停用状态。
+    let mut old = manifest();
+    old["version"] = json!("0.0.1");
+    old["settings"] = json!([{"key":"name","type":"string","required":true,"label":"名称"}]);
+    let package = archive(&old, b"disabled fixture", false)?;
+    let plan = request(&app, &admin, "POST", PREVIEW, package, 200).await;
+    install(&app, &admin, &plan, 200).await;
+    let local = installed(&app, &admin).await.unwrap();
+    assert_eq!(local["origin"], "local");
+    assert_eq!(local["status"], "stopped");
+
+    let new = manifest();
+    let package = archive(&new, &source_program()?, false)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let update = json!({
+        "id": ID, "kind": new["kind"], "expected_version": old["version"], "version": new["version"],
+        "url": format!("http://{}/pkg", listener.local_addr()?),
+        "size": package.len(), "sha256": hash(&package)
+    });
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let count = downloads.clone();
+    let mock = Router::new().route(
+        "/pkg",
+        get(move || async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            package
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await });
+    for (field, value) in [
+        ("kind", "service"),
+        ("expected_version", "0.0.0"),
+        ("expected_version", "0.0.1+stale"),
+        ("version", "0.0.1"),
+        ("version", "0.0.1+build"),
+        ("version", "0.0.0"),
+        ("version", "0.0.2-rc.1"),
+    ] {
+        let mut invalid = update.clone();
+        invalid[field] = json!(value);
+        request(&app, &admin, "POST", PREVIEW, Json(invalid), 400).await;
+        assert_eq!(downloads.load(Ordering::SeqCst), 0, "{field}={value}");
+    }
+    let plan = request(&app, &admin, "POST", PREVIEW, Json(&update), 200).await;
+    assert_eq!(plan["installed_version"], old["version"]);
+    install(&app, &admin, &plan, 200).await;
+    let upgraded = installed(&app, &admin).await.unwrap();
+    assert_eq!(upgraded["version"], new["version"]);
+    assert_eq!(upgraded["enabled"], false);
+    assert_eq!(upgraded["status"], "stopped");
+    assert_eq!(upgraded["rollback"], true);
+
+    let path = format!("/api/plugins/{ID}");
+    let rollback = format!("{path}/rollback");
+    request(&app, &admin, "POST", &rollback, Json(json!({})), 200).await;
+    let restored = installed(&app, &admin).await.unwrap();
+    assert_eq!(restored["version"], old["version"]);
+    assert_eq!(restored["status"], "stopped");
+    request(&app, &admin, "DELETE", &path, Json(json!({})), 200).await;
+    request(&app, &admin, "POST", PREVIEW, Json(update), 400).await;
+    assert_eq!(downloads.load(Ordering::SeqCst), 1);
+    assert!(installed(&app, &admin).await.is_none());
+    server.abort();
+    app.plugins.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn only_the_selected_ready_source_can_import_and_refresh_its_subscription()
 -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;

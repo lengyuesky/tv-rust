@@ -170,6 +170,8 @@ LunaTV 从 `0.2.0` 起提供订阅解析。插件识别包含 `api_site` 的 JSO
 
 `/api/plugins` 和 `/api/subscriptions` 系列接口要求管理员登录，写请求使用 `X-TV-Request: 1` 并通过同源检查。`GET /api/plugins` 提供插件 ID、类型、版本、来源、状态、提示、字段定义和脱敏设置。`GET /api/plugins/index` 从 `TV_PLUGIN_INDEX` 指定的 URL 读取插件目录，默认读取 GitHub 最新稳定版的安装索引。目录尚未发布或不可用时，可直接提交下载地址或上传本地包。[默认索引](https://github.com/lengyuesky/tv-rust/releases/latest/download/index.json)
 
+`GET /api/plugins/updates` 读取同一目录，返回 `{"updates":[...]}`。每项包含 `id,kind,expected_version,version,url,size,sha256`。宿主按 ID、类型和协议匹配本地安装的插件（含已停用的插件），按 SemVer 优先级选出高于当前版本的最高稳定版。网页逐项将返回值提交给预检接口，再用对应的令牌安装。携带 `expected_version` 时，宿主在下载前和预检完成前核对已装版本，提交安装时再次核对已装清单。
+
 1. `POST /api/plugins/preview` 接收 `application/octet-stream` 包体或 JSON `{url,sha256?}`。从索引安装时同时提交 `id,kind,version,size,sha256`。宿主检查摘要、包大小、清单、本机入口和挂载冲突，返回预检结果及绑定登录会话的 `token`，有效期 600 秒。
 2. `POST /api/plugins/install` 提交 `{"token":"..."}`。首次安装缺少必填设置时，先保存配置再启用。切换使用数据卷内的 `.staging`、`.change` 和 `.backup` 目录，重启时根据完成标记恢复中断的操作。
 3. `PATCH /api/plugins/{id}/settings` 提交 `{"settings":{...}}`，省略的字段保留原值。管理接口只显示私密字段是否已设置。`POST /api/plugins/{id}/{enable|disable|restart|rollback}` 管理进程和本地版本，`DELETE /api/plugins/{id}` 卸载本地包。卸载保留设置、订阅、授权和观看记录，重新安装同 ID 的兼容版本后可继续使用。

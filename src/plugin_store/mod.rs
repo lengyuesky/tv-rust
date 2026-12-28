@@ -44,6 +44,7 @@ pub(crate) async fn request(
     match (method.as_str(), parts.as_slice()) {
         ("GET", ["plugins"]) => return list(app).await,
         ("GET", ["plugins", "index"]) => return package::index(app).await,
+        ("GET", ["plugins", "updates"]) => return package::updates(app).await,
         ("POST", ["plugins", "preview"]) => return package::preview(app, who, body, upload).await,
         _ => {}
     }

@@ -11,8 +11,31 @@
 .source-row a.source-health {
   font-size: 11px;
 }
+.plugin-heading {
+  flex-wrap: wrap;
+}
+.plugin-heading > div {
+  min-width: 0;
+}
 .plugin-heading h2 {
   gap: 4px;
+}
+.plugin-toolbar {
+  display: flex;
+  gap: 10px;
+}
+.plugin-update-status {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.plugin-update-version {
+  color: var(--accent);
+}
+.plugin-errors {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 .subscription-main,
 .subscription-import,
@@ -134,7 +157,8 @@
   font-size: 13px;
 }
 @media (max-width: 720px) {
-  .plugin-heading .primary {
+  .plugin-heading .primary,
+  .plugin-heading .outline {
     padding: 10px 12px;
   }
   .plugin-row {
@@ -163,5 +187,15 @@
   .plugin-actions .outline {
     padding: 8px;
     font-size: 12px;
+  }
+}
+@media (max-width: 520px) {
+  .plugin-toolbar:has(.outline) {
+    width: 100%;
+  }
+  .plugin-toolbar:has(.outline) button {
+    flex: 1;
+    padding: 10px 4px;
+    gap: 5px;
   }
 }
